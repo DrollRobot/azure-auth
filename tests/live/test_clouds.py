@@ -53,6 +53,7 @@ from tests.live.support import (
     SIGN_IN_BROWSER,
     SIGN_IN_TIMEOUT_SECONDS,
     TENANT,
+    THUMBPRINT,
     USERNAME,
     _flag,
     app_certificate,
@@ -61,6 +62,7 @@ from tests.live.support import (
     live_tenant,
     needs_app,
     needs_graph,
+    needs_store_certificate,
     needs_user,
     sign_in_step,
     tenant_domain,
@@ -213,12 +215,14 @@ def test_a_tenant_behind_a_host_that_cannot_be_reached_is_an_error_not_a_miss() 
 
 
 def test_no_host_answering_in_time_is_an_error() -> None:
-    # No TLS handshake completes in a millisecond, so every host times out.
+    # No TLS handshake completes in a millisecond, so every host times out. Where there is no
+    # IPv6 route, the connection fails before the timeout with "network unreachable": the
+    # error the last address tried gives. The lookup fails the same way either way.
     domain, _, _ = REFERENCE_TENANTS["commercial"]
     with pytest.raises(NetworkError, match="could not be reached") as caught:
         Tenant.lookup(domain, timeout=0.001)
 
-    assert isinstance(caught.value.__cause__, httpx2.TimeoutException)
+    assert isinstance(caught.value.__cause__, httpx2.TimeoutException | httpx2.ConnectError)
 
 
 def test_only_the_chosen_clouds_are_asked() -> None:
@@ -406,7 +410,7 @@ def test_a_context_for_a_tenant_that_does_not_exist_fails_when_it_is_created() -
         AuthContext("no-such-tenant-4f1c.onmicrosoft.com", username="nobody@example.invalid")
 
 
-@needs_app
+@needs_store_certificate
 @pytest.mark.parametrize("cloud", CLOUDS, ids=lambda cloud: cloud.name)
 def test_an_app_given_the_wrong_cloud_fails_at_sign_in(cloud: Cloud) -> None:
     """A tenant built by hand with the wrong cloud is taken as given; Entra refuses it.
@@ -414,11 +418,16 @@ def test_an_app_given_the_wrong_cloud_fails_at_sign_in(cloud: Cloud) -> None:
     What Entra answers, measured 2026-09-29: the certificate assertion is addressed to the
     wrong cloud's token endpoint, and is refused with AADSTS700023 ("Client assertion
     audience claim does not match Realm issuer").
+
+    Only the store certificate's assertion, which the package builds, is refused that way.
+    MSAL builds a PFX's, and measured 2026-12-16 the US Government sign-in host sent it on to
+    a commercial tenant's own token endpoint, which issued a token for US Government Graph;
+    China refused it with AADSTS500011 (no such resource in the tenant).
     """
     if cloud == live_cloud():
         pytest.skip(f"the configured tenant lives in {cloud.name}")
     auth = AuthContext(
-        Tenant(live_tenant().id, cloud), client_id=APP_CLIENT_ID, **app_certificate()
+        Tenant(live_tenant().id, cloud), client_id=APP_CLIENT_ID, certificate_thumbprint=THUMBPRINT
     )
 
     with pytest.raises(AuthError, match="AADSTS700023"):
