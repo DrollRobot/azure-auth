@@ -13,8 +13,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keyring. Install the `disk-cache` extra (`azure-auth[disk-cache]`) to use them.
 - `AuthContext(keyring_unlock_prompt=False)` raises the new `KeyringLocked` instead of showing
   the keyring's unlock prompt (Linux).
+- `scripts/tpm_entra_certificate.py` creates and manages app sign-in certificates on Linux,
+  like `TPMEntraCertificate.ps1` on Windows, with the private key in the TPM or the keyring.
+  Sign-in with a key in a Linux TPM is not supported yet.
 
 ### Changed
+
+- The Windows certificate script is now `TPMEntraCertificate.ps1`, and also lists, exports and
+  removes certificates. Run `TPMEntraCertificate.ps1 -New` where you ran
+  `New-TPMEntraCertificate.ps1`.
 
 - On Linux, a disk cache written by an earlier version, through PyGObject, is not read. Sign
   in again.

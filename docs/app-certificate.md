@@ -37,13 +37,14 @@ az ad app permission admin-consent --id <application client id>
 
 ## Windows certificate store
 
-[`New-TPMEntraCertificate.ps1`](https://github.com/DrollRobot/azure-auth/blob/main/scripts/New-TPMEntraCertificate.ps1)
+[`TPMEntraCertificate.ps1`](https://github.com/DrollRobot/azure-auth/blob/main/scripts/TPMEntraCertificate.ps1)
 creates a certificate whose private key is generated in the TPM and can't be exported. Run it
 on the machine that will run your code: the script works on its own, without this package. It
-saves only the public `.cer` file, which you upload in step 2 above.
+saves only the public `.cer` file, which you upload in step 2 above. `-List`, `-Export` and
+`-Remove` manage the certificates it made; `Get-Help .\TPMEntraCertificate.ps1` describes them.
 
 ```powershell
-.\New-TPMEntraCertificate.ps1 -Subject my-app
+.\TPMEntraCertificate.ps1 -New -Subject my-app
 ```
 
 Then sign in with the certificate's thumbprint:
@@ -92,6 +93,38 @@ auth = AuthContext(
 
 On Linux and macOS, pass the certificate and its private key. Keep the private key in the
 system keyring (libsecret, Keychain), never in a plain-text file.
+
+On Linux,
+[`tpm_entra_certificate.py`](https://github.com/DrollRobot/azure-auth/blob/main/scripts/tpm_entra_certificate.py)
+is the counterpart of the Windows script above: `new`, `list`, `export` and `remove`, and
+`--help` describes them. It works on its own, without this package; uv installs what it needs.
+It saves only the public `.cer` file, which you upload in step 2 above. It keeps the private
+key in one of two places:
+
+- `--provider tpm` (the default): in the TPM, where it can't be exported. It needs OpenSSL's
+  TPM provider (on Ubuntu, the `tpm2-openssl` package). This package can't sign in with a key
+  in a Linux TPM yet.
+- `--provider software`: in the keyring, as a PFX. The key is made in memory and never
+  touches the disk. It is encrypted with your login password, but it can be exported: while
+  the keyring is unlocked, any program running as you can read it.
+
+```bash
+uv run tpm_entra_certificate.py new --subject my-app --provider software
+```
+
+Sign in with the PFX it stored, under service `entra-certificate` and the certificate's
+thumbprint:
+
+```python
+import base64
+
+import keyring
+
+pfx = base64.b64decode(keyring.get_password("entra-certificate", THUMBPRINT))
+auth = AuthContext(TENANT, client_id=APP_CLIENT_ID, certificate_pfx=pfx)
+```
+
+Or pass a certificate you made some other way:
 
 ```python
 from pathlib import Path
