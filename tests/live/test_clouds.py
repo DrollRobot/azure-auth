@@ -53,9 +53,9 @@ from tests.live.support import (
     SIGN_IN_BROWSER,
     SIGN_IN_TIMEOUT_SECONDS,
     TENANT,
-    THUMBPRINT,
     USERNAME,
     _flag,
+    app_certificate,
     ensure_sign_in,
     live_cloud,
     live_tenant,
@@ -418,7 +418,7 @@ def test_an_app_given_the_wrong_cloud_fails_at_sign_in(cloud: Cloud) -> None:
     if cloud == live_cloud():
         pytest.skip(f"the configured tenant lives in {cloud.name}")
     auth = AuthContext(
-        Tenant(live_tenant().id, cloud), client_id=APP_CLIENT_ID, certificate_thumbprint=THUMBPRINT
+        Tenant(live_tenant().id, cloud), client_id=APP_CLIENT_ID, **app_certificate()
     )
 
     with pytest.raises(AuthError, match="AADSTS700023"):
@@ -450,9 +450,7 @@ def test_an_app_sign_in_reaches_its_clouds_token_server(
     it names, so it only names the tenants in ``FAIR_GAME_TENANTS``. The US Government one is
     the only sign-in these tests make outside the configured tenant's cloud.
     """
-    auth = AuthContext(
-        make_tenant(), client_id=str(uuid.uuid4()), certificate_thumbprint=THUMBPRINT
-    )
+    auth = AuthContext(make_tenant(), client_id=str(uuid.uuid4()), **app_certificate())
 
     with pytest.raises(AuthError, match="AADSTS700016"):
         auth.acquire_token([f"{auth.tenant.cloud.graph}/.default"])

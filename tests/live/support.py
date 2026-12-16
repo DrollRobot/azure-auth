@@ -9,11 +9,16 @@ Environment variables:
   Exchange and ARM tests run on their own. A tenant can block the application, and the China
   cloud does not have it.
 * ``AZURE_AUTH_TEST_APP_CLIENT_ID`` and ``AZURE_AUTH_TEST_CERT_THUMBPRINT``: app-flow tests
-  with a certificate in ``CurrentUser\\My`` (needs ``Organization.Read.All`` on Graph). With
+  with a certificate in ``CurrentUser\\My`` (needs ``Organization.Read.All`` on Graph). The
+  thumbprints are Windows only, ignored elsewhere. With
   ``AZURE_AUTH_TEST_EXCHANGE`` or ``_IPPS`` set, the application runs cmdlets too, and needs
   ``Exchange.ManageAsApp`` and the Exchange or Compliance Administrator role. The tests
   upload throwaway certificates to the application and take them off again, so it should be
   one made for them.
+* ``AZURE_AUTH_TEST_CERT_PFX_SERVICE`` and ``AZURE_AUTH_TEST_CERT_PFX_USERNAME``: the
+  certificate off Windows, or on Windows with no thumbprint set: the keyring service and
+  username a PFX of a certificate uploaded to the same application is stored under,
+  base64-encoded and with no password. The tests of the store itself skip.
 * ``AZURE_AUTH_TEST_MACHINE_CERT_THUMBPRINT``: a second certificate uploaded to the same
   application, in ``LocalMachine\\My``. The account running the tests must be able to read
   its private key.
@@ -85,6 +90,10 @@ from urllib.parse import urlsplit
 import httpx2
 import keyring
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+from cryptography.hazmat.primitives.serialization import pkcs12
 
 from azure_auth import (
     AuthContext,
@@ -174,8 +183,21 @@ USERNAME = os.environ.get("AZURE_AUTH_TEST_USERNAME", "")
 GRAPH = os.environ.get("AZURE_AUTH_TEST_GRAPH") == "1"
 NONADMIN = os.environ.get("AZURE_AUTH_TEST_NONADMIN_USERNAME", "")
 APP_CLIENT_ID = os.environ.get("AZURE_AUTH_TEST_APP_CLIENT_ID", "")
-THUMBPRINT = os.environ.get("AZURE_AUTH_TEST_CERT_THUMBPRINT", "")
-MACHINE_THUMBPRINT = os.environ.get("AZURE_AUTH_TEST_MACHINE_CERT_THUMBPRINT", "")
+# The Windows certificate store's thumbprints mean nothing elsewhere, so one .env serves both.
+THUMBPRINT = (
+    os.environ.get("AZURE_AUTH_TEST_CERT_THUMBPRINT", "").strip() if sys.platform == "win32" else ""
+)
+MACHINE_THUMBPRINT = (
+    os.environ.get("AZURE_AUTH_TEST_MACHINE_CERT_THUMBPRINT", "").strip()
+    if sys.platform == "win32"
+    else ""
+)
+PFX_SERVICE = os.environ.get("AZURE_AUTH_TEST_CERT_PFX_SERVICE", "")
+PFX_USERNAME = os.environ.get("AZURE_AUTH_TEST_CERT_PFX_USERNAME", "")
+# Which certificate the app-flow tests sign in with: the store one when a thumbprint is set,
+# else the keyring PFX.
+HAS_PFX = bool(PFX_SERVICE and PFX_USERNAME) and not THUMBPRINT
+HAS_APP_CERTIFICATE = bool(TENANT and APP_CLIENT_ID and (THUMBPRINT or HAS_PFX))
 SECRET_SERVICE = os.environ.get("AZURE_AUTH_TEST_APP_SECRET_SERVICE", "")
 SECRET_USERNAME = os.environ.get("AZURE_AUTH_TEST_APP_SECRET_USERNAME", "")
 KEYVAULT_URL = os.environ.get("AZURE_AUTH_TEST_KEYVAULT_URL", "")
@@ -211,12 +233,23 @@ needs_nonadmin = pytest.mark.skipif(
     reason="set AZURE_AUTH_TEST_TENANT_ID and AZURE_AUTH_TEST_NONADMIN_USERNAME",
 )
 needs_app = pytest.mark.skipif(
+    not HAS_APP_CERTIFICATE,
+    reason="set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID, and _CERT_THUMBPRINT or "
+    "_CERT_PFX_SERVICE and _CERT_PFX_USERNAME",
+)
+needs_store_certificate = pytest.mark.skipif(
     not (TENANT and APP_CLIENT_ID and THUMBPRINT),
-    reason="set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID and _CERT_THUMBPRINT",
+    reason="Windows only: set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID and _CERT_THUMBPRINT",
+)
+needs_app_pfx = pytest.mark.skipif(
+    not (TENANT and APP_CLIENT_ID and HAS_PFX),
+    reason="set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID, _CERT_PFX_SERVICE and "
+    "_CERT_PFX_USERNAME, and no _CERT_THUMBPRINT",
 )
 needs_machine_certificate = pytest.mark.skipif(
     not (TENANT and APP_CLIENT_ID and MACHINE_THUMBPRINT),
-    reason="set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID and _MACHINE_CERT_THUMBPRINT",
+    reason="Windows only: set AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID and "
+    "_MACHINE_CERT_THUMBPRINT",
 )
 needs_app_secret = pytest.mark.skipif(
     not (TENANT and APP_CLIENT_ID and SECRET_SERVICE and SECRET_USERNAME),
@@ -265,7 +298,7 @@ needs_arm_or_keyvault = pytest.mark.skipif(
 # What restore_baseline keeps. The consent baseline needs the administrator and the Graph
 # command-line application; the application's certificates need the application.
 KEEPS_CONSENT = bool(TENANT and USERNAME and GRAPH)
-KEEPS_CERTIFICATES = bool(TENANT and APP_CLIENT_ID and THUMBPRINT)
+KEEPS_CERTIFICATES = HAS_APP_CERTIFICATE
 
 # The common name of every certificate a test uploads to the application. restore_baseline
 # takes each one back off; the certificates the application is configured with stay.
@@ -340,8 +373,43 @@ def live_user_auth(cache_path: Path, *, tenant: str = TENANT) -> AuthContext:
     )
 
 
+def app_pfx() -> bytes:
+    """Read the test application's PFX from the keyring.
+
+    It is read on every call and only ever held in memory. A missing or unreadable entry fails
+    the test: the environment says there is one.
+
+    Returns:
+        The PFX archive.
+    """
+    stored = keyring.get_password(PFX_SERVICE, PFX_USERNAME)
+    if not stored:
+        pytest.fail(
+            f"the keyring holds no password for service {PFX_SERVICE!r} and username "
+            f"{PFX_USERNAME!r}"
+        )
+    try:
+        return base64.b64decode(stored, validate=True)
+    except ValueError:
+        pytest.fail(
+            f"the keyring entry for service {PFX_SERVICE!r} and username {PFX_USERNAME!r} is "
+            "not base64"
+        )
+
+
+def app_certificate() -> dict[str, Any]:
+    """Return the ``AuthContext`` arguments naming the test application's certificate.
+
+    Returns:
+        The store certificate's thumbprint when one is set, else the PFX from the keyring.
+    """
+    if THUMBPRINT:
+        return {"certificate_thumbprint": THUMBPRINT}
+    return {"certificate_pfx": app_pfx()}
+
+
 def live_app_auth(**kwargs: Any) -> AuthContext:
-    """Return a context that signs in as the test application with the store certificate.
+    """Return a context that signs in as the test application with its certificate.
 
     Args:
         **kwargs: Further ``AuthContext`` arguments, such as the cache.
@@ -349,7 +417,7 @@ def live_app_auth(**kwargs: Any) -> AuthContext:
     Returns:
         The context.
     """
-    return AuthContext(TENANT, client_id=APP_CLIENT_ID, certificate_thumbprint=THUMBPRINT, **kwargs)
+    return AuthContext(TENANT, client_id=APP_CLIENT_ID, **app_certificate(), **kwargs)
 
 
 def app_secret() -> str:
@@ -1001,12 +1069,12 @@ def _b64url(data: bytes) -> str:
 
 
 def _key_proof(object_id: str) -> str:
-    """Build the proof ``addKey`` and ``removeKey`` require, signed with the store certificate.
+    """Build the proof ``addKey`` and ``removeKey`` require, signed with the app certificate.
 
     The application proves it holds one of its keys before it may change them, and needs no
     Graph permission for it: a JWT signed by a certificate it already holds, issued by the
-    application's object id. ``x5t`` names the certificate by its SHA-1 thumbprint, which is
-    the thumbprint itself.
+    application's object id. ``x5t`` names the certificate by its SHA-1 thumbprint. The
+    store certificate signs through Windows; the keyring PFX's key signs here, in memory.
 
     Args:
         object_id: The application's object id, not its client id.
@@ -1014,12 +1082,27 @@ def _key_proof(object_id: str) -> str:
     Returns:
         The signed JWT.
     """
+    if THUMBPRINT:
+        thumbprint = bytes.fromhex(THUMBPRINT)
+
+        def sign(digest: bytes) -> bytes:
+            return cng.sign_digest(THUMBPRINT, digest, padding="pkcs1")
+
+    else:
+        key, certificate, _chain = pkcs12.load_key_and_certificates(app_pfx(), None)
+        assert isinstance(key, rsa.RSAPrivateKey), "the keyring PFX needs an RSA private key"
+        assert certificate is not None, "the keyring PFX needs its certificate"
+        thumbprint = certificate.fingerprint(hashes.SHA1())  # noqa: S303 - x5t is SHA-1
+
+        def sign(digest: bytes) -> bytes:
+            return key.sign(digest, padding.PKCS1v15(), Prehashed(hashes.SHA256()))
+
     now = int(time.time())
-    header = {"alg": "RS256", "typ": "JWT", "x5t": _b64url(bytes.fromhex(THUMBPRINT))}
+    header = {"alg": "RS256", "typ": "JWT", "x5t": _b64url(thumbprint)}
     claims = {"aud": _KEY_PROOF_AUDIENCE, "iss": object_id, "nbf": now, "exp": now + 600}
     signing_input = ".".join(_b64url(json.dumps(part).encode()) for part in (header, claims))
     digest = hashlib.sha256(signing_input.encode("ascii")).digest()
-    return f"{signing_input}.{_b64url(cng.sign_digest(THUMBPRINT, digest, padding='pkcs1'))}"
+    return f"{signing_input}.{_b64url(sign(digest))}"
 
 
 def _application(graph: BlockingGraphClient) -> dict[str, Any]:

@@ -10,13 +10,14 @@ each secret it handled. No secret is printed: a failure names the kind and where
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 
 import msal
 import pytest
 
 from azure_auth import AuthContext, GraphClient
-from azure_auth.auth.credentials import CertStoreCredential
+from azure_auth.auth.credentials import CertStoreCredential, PemCertificateCredential
 from azure_auth.clients.keyvault import KeyVaultClient
 from azure_auth.sync import GraphClient as BlockingGraphClient
 from azure_auth.sync.keyvault import KeyVaultClient as BlockingKeyVaultClient
@@ -26,13 +27,15 @@ from tests.live.support import (
     KEYVAULT_URL,
     TENANT,
     THUMBPRINT,
+    app_pfx,
     app_secret,
     ensure_sign_in,
     live_user_auth,
-    needs_app,
+    needs_app_pfx,
     needs_app_secret,
     needs_graph,
     needs_keyvault,
+    needs_store_certificate,
     needs_user,
     sign_in_to_vault,
 )
@@ -108,7 +111,7 @@ async def test_graph_requests_and_a_token_refresh_log_no_token(cache_path: Path)
     assert_no_secrets(records, held_tokens(auth, into=tokens))
 
 
-@needs_app
+@needs_store_certificate
 async def test_a_store_certificate_sign_in_logs_no_assertion(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -128,6 +131,28 @@ async def test_a_store_certificate_sign_in_logs_no_assertion(
             await graph.get_all("/organization")
     assert assertions, "no assertion was built, so the sign-in did not use the certificate"
     assert_no_secrets(records, {"client assertion": assertions, **held_tokens(auth)})
+
+
+@needs_app_pfx
+async def test_a_keyring_pfx_sign_in_logs_no_private_key() -> None:
+    """The PFX read from the keyring, and the private key in it, are not logged, nor the token.
+
+    MSAL builds and signs this assertion itself, so the test looks for what it is given.
+    """
+    pfx = app_pfx()
+    private_key = PemCertificateCredential.from_pfx(pfx, None).private_key_pem
+    with all_logs_at_debug() as records:
+        auth = AuthContext(TENANT, client_id=APP_CLIENT_ID, certificate_pfx=pfx)
+        async with GraphClient(auth) as graph:
+            await graph.get_all("/organization")
+    assert_no_secrets(
+        records,
+        {
+            "private key": [private_key],
+            "PFX": [base64.b64encode(pfx).decode("ascii")],
+            **held_tokens(auth),
+        },
+    )
 
 
 @needs_app_secret

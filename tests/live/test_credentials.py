@@ -24,13 +24,16 @@ from tests.live.support import (
     APP_CLIENT_ID,
     MACHINE_THUMBPRINT,
     TENANT,
+    app_pfx,
     live_app_auth,
     live_secret_auth,
     needs_app,
+    needs_app_pfx,
     needs_app_secret,
     needs_exchange,
     needs_ipps,
     needs_machine_certificate,
+    needs_store_certificate,
     sign_in_once_accepted,
     token_claims,
     upload_temporary_certificate,
@@ -39,7 +42,7 @@ from tests.live.support import (
 pytestmark = [pytest.mark.e2e, pytest.mark.live, pytest.mark.anyio]
 
 
-@needs_app
+@needs_store_certificate
 async def test_app_flow_with_a_store_certificate() -> None:
     auth = live_app_auth()
     async with GraphClient(auth) as graph:
@@ -47,6 +50,15 @@ async def test_app_flow_with_a_store_certificate() -> None:
     assert organization
     # Which algorithm Entra ID accepted for this key is worth knowing; see plan section 4.
     print(f"client assertion algorithm in use: {auth._given.credential.algorithm}")  # type: ignore[union-attr]
+
+
+@needs_app_pfx
+async def test_app_flow_with_a_pfx_from_the_keyring() -> None:
+    """The PFX kept in the keyring, the certificate where there is no Windows store, signs in."""
+    auth = AuthContext(TENANT, client_id=APP_CLIENT_ID, certificate_pfx=app_pfx())
+    async with GraphClient(auth) as graph:
+        organization = await graph.get_all("/organization")
+    assert organization
 
 
 @needs_machine_certificate
