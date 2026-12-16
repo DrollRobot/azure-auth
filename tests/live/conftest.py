@@ -38,6 +38,7 @@ refill the caches it empties.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +47,7 @@ from typing import Any
 import pytest
 
 from azure_auth import AuthContext
+from azure_auth.auth import cache as cache_module
 from azure_auth.auth.cache import _reminder_file, build_cache, default_cache_path
 from tests.live.support import (
     BROKER_CACHE_NAME,
@@ -114,18 +116,23 @@ def _live_cache_path() -> Iterator[Path]:
     """The live tests' disk cache (:func:`live_cache_file`), with its reminder in place.
 
     A credential store nobody sees is a credential store nobody deletes. So before the first
-    test touches the cache, when ``AZURE_AUTH_TEST_CACHE_REMINDER_PATH`` is set, the package's
-    reminder (``cache_reminder``) is put there, pointing at the cache's folder. The end-of-run
-    summary names the cache files either way (:func:`pytest_terminal_summary`). After the last
-    test, the caches' unwritten tokens are written, so the summary describes the files as the
-    run leaves them.
+    test touches the cache, when ``AZURE_AUTH_TEST_CACHE_REMINDER_PATH`` is set (Windows only),
+    the package's reminder (``cache_reminder``) is put there, pointing at the cache's folder.
+    The end-of-run summary names the cache files either way (:func:`pytest_terminal_summary`).
+    After the last test, the unwritten tokens of the caches the tests opened are written, so the
+    summary describes the files as the run leaves them. A cache no test opened is left alone:
+    opening it would fail a run on a machine with no keyring even when every test skipped.
     """
     path = live_cache_file()
     if CACHE_REMINDER:
         build_cache("disk", path, CACHE_REMINDER)
     yield path
-    for cache in (path, path.with_name(BROKER_CACHE_NAME)):
-        build_cache("disk", cache).flush()
+    for cache in list(cache_module._disk_caches.values()):
+        if Path(cache.path).resolve() in (
+            path.resolve(),
+            path.with_name(BROKER_CACHE_NAME).resolve(),
+        ):
+            cache.flush()
 
 
 def pytest_terminal_summary(
@@ -146,13 +153,24 @@ def pytest_terminal_summary(
         stat = path.stat()
         modified = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="minutes")
         terminalreporter.line(f"{path}  ({stat.st_size} bytes, modified {modified})")
-    terminalreporter.line(
-        "Encrypted, but they hold the live tests' sign-in, refresh token included."
-        " Delete them when testing ends."
-    )
+    if sys.platform == "win32":
+        terminalreporter.line(
+            "Encrypted, but they hold the live tests' sign-in, refresh token included."
+            " Delete them when testing ends."
+        )
+    elif sys.platform.startswith("linux"):
+        terminalreporter.line(
+            "The live tests' sign-in, refresh token included, is in the keyring, not in these"
+            " files. Delete it with azure_auth.delete_cache(<file>) when testing ends."
+        )
+    else:
+        terminalreporter.line(
+            "The live tests' sign-in, refresh token included, is in the Keychain, not in these"
+            " files. Delete it in Keychain Access when testing ends."
+        )
     if CACHE_REMINDER:
         terminalreporter.line(f"Reminder: {_reminder_file(Path(CACHE_REMINDER))}")
-    else:
+    elif sys.platform == "win32":
         terminalreporter.line(
             "No reminder on your desk: set AZURE_AUTH_TEST_CACHE_REMINDER_PATH to a folder you"
             " look at."

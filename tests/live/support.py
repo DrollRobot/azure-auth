@@ -49,8 +49,8 @@ Environment variables:
   the chosen-browser sign-in test; give at least one argument, so it covers passing them.
   The unanswered sign-in test runs the program headless, in a profile of its own and
   without the arguments, and needs Edge or Chrome for that.
-* ``AZURE_AUTH_TEST_CACHE_REMINDER_PATH``: Windows only. A folder in plain sight, such as the
-  Desktop, or a ``.url`` file in one. Every live run puts a shortcut there
+* ``AZURE_AUTH_TEST_CACHE_REMINDER_PATH``: Windows only, ignored elsewhere. A folder in plain
+  sight, such as the Desktop, or a ``.url`` file in one. Every live run puts a shortcut there
   (``AZURE-AUTH_MSAL_CACHE_DELETEME.url`` in a folder) opening the folder that holds the
   encrypted token cache the tests leave behind: the package's ``cache_reminder``. The
   end-of-run summary names the cache files whether or not this is set.
@@ -74,6 +74,7 @@ import functools
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterable, Iterator, Sequence
@@ -193,7 +194,13 @@ BROWSER: list[str] = json.loads(os.environ.get("AZURE_AUTH_TEST_BROWSER") or "[]
 # for the system default.
 SIGN_IN_BROWSER: list[str] | None = BROWSER or None
 # Where the live tests' cache reminder goes (``AuthContext(cache_reminder=)``), or "" for none.
-CACHE_REMINDER = os.environ.get("AZURE_AUTH_TEST_CACHE_REMINDER_PATH", "").strip()
+# Windows only, as the package's cache_reminder is: elsewhere the cache's folder holds no token.
+# Ignored off Windows, so one .env serves every platform.
+CACHE_REMINDER = (
+    os.environ.get("AZURE_AUTH_TEST_CACHE_REMINDER_PATH", "").strip()
+    if sys.platform == "win32"
+    else ""
+)
 
 needs_user = pytest.mark.skipif(
     not (TENANT and USERNAME),
