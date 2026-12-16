@@ -43,8 +43,17 @@ A working sync implementation of the same sign-in steps exists in m365-gdap-runn
   client id has a token from one account, it keeps that account for the life of the context.
 - A window from a customer context created without `username=`. Those contexts keep today's
   behavior.
-- Falling back on a network error. A network error says nothing about whether GDAP reaches the
-  tenant, so it is raised.
+- Falling back on an error that says nothing about whether GDAP reaches the tenant. These are
+  raised, and no fallback happens:
+  - a network error;
+  - an Entra server error (a 5xx). Both sign-ins send their token request to the same
+    endpoint, the customer tenant's, so the direct sign-in would most likely fail the same way.
+    The choice of account is also kept for the rest of the run, so one temporary fault would
+    move the customer to the direct account for good;
+  - a local error, such as a locked keyring (`KeyringLocked`), a cache that cannot be encrypted
+    (`CacheEncryptionUnavailable`), an unusable broker (`BrokerUnavailable`) or two cached
+    accounts for one username (`AccountSelectionRequired`). The direct sign-in uses the same
+    cache and settings, so it would fail the same way.
 
 ## Approaches considered
 
@@ -99,13 +108,14 @@ At the first token request for a client id:
    the partner signs in again with `reauthenticate=True` for that client id, which asks for
    the password again. This happens at most once for each client id on each partner context.
    The context then tries the partner sign-in again.
-3. If the partner sign-in still fails with an `AuthError`, the context signs in as
-   `username`. If the partner failure was `ConsentRequired`, the direct sign-in opens Entra's
-   consent screen, so an administrator can tick "Consent on behalf of your organization".
-   GDAP then reaches that customer on later runs.
+3. If Entra still refuses the partner sign-in, the context signs in as `username`. Entra
+   refuses it when the error is `InteractionRequired`, `ConsentRequired`, or another
+   `AuthError` made from Entra's answer (its `error` field holds the OAuth error, such as
+   `invalid_grant` for AADSTS50020). Every other error is raised (see Anti-goals). If the
+   partner failure was `ConsentRequired`, the direct sign-in opens Entra's consent screen, so
+   an administrator can tick "Consent on behalf of your organization". GDAP then reaches that
+   customer on later runs.
 4. The context keeps the account that worked for that client id, for the life of the context.
-
-A `NetworkError` at any step is raised, and no fallback happens.
 
 Further rules:
 
@@ -135,8 +145,8 @@ await login_all(graph, exchange)  # name and place are placeholders, see "Left t
 - Every client gets a new token from Entra through the partner sign-in, as
   `client.login(fresh=True)` does. Steps 1 and 2 above apply to each one.
 - If every client succeeds, the context uses the partner account for every client id.
-- If any client fails, every client signs in as `username`. A client whose partner failure was
-  `ConsentRequired` gets the consent screen.
+- If Entra refuses any client, every client signs in as `username`. Any other error is
+  raised. A client whose partner failure was `ConsentRequired` gets the consent screen.
 - After the call, the context uses that one account for every client id, including clients
   not passed to the call. A later refusal raises the error and does not switch accounts.
 - It must be called before any client of that context sends a request. If any client id
