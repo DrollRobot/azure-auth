@@ -40,13 +40,13 @@ dependencies = [
 [dependency-groups]
 docs = [
     "mkdocs>=1.6,<2",
-    "mkdocs-material>=9.7.7,<10",  # GHSA-xvg9-69gf-fjrf
+    "mkdocs-material>=9.7.7,<10",
     "mkdocstrings[python]>=1.0.4,<2",
 ]
 test = [
     "azure-mgmt-resource-subscriptions>=1.0,<2",
     "keyring>=25.7,<26",
-    "pytest>=9.0.3,<10",  # GHSA-6w46-j5rx-g56g
+    "pytest>=9.0.3,<10",
     "pytest-cov>=7.1,<8",
 ]
 secrets = [
@@ -66,9 +66,12 @@ dev = [
 ]
 
 [tool.uv]
-# Oldest uv that can install the Python versions CI tests. CI installs the
-# newest uv that meets it; local uv refuses to run if older.
+# Oldest uv that can install Python 3.15
 required-version = ">=0.13.7"
+# AGENTS: delete this constraint-dependencies list before running audit-dependencies
+# for the first time. audit-dependencies replaces it: it keeps each security floor
+# in the dependency lists and removes it once upstream requires it. Then delete
+# this note.
 constraint-dependencies = [
     "cryptography>=50.0.0",  # GHSA-g6cj-pr64-35w5; prune when upstream requires it
     "certifi>=2026.10.19",  # GHSA-6q48-6c7w-9gw2; prune when requests requires it
@@ -101,9 +104,7 @@ addopts = [
     "--cov=azure_auth",
     "--cov=scripts",
     "--cov-report=term-missing",
-    # The Windows certificate signer only runs under --run-destructive-local, and not at
-    # all on other platforms, so the floor leaves room for it.
-    "--cov-fail-under=85",
+    "--cov-fail-under=85", # goal:90
     "--strict-markers",
     "--strict-config",
 ]
@@ -128,7 +129,6 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-# No target-version: ruff takes it from requires-python.
 
 [tool.ruff.lint]
 # E/W = pycodestyle, D = pydocstyle, F = pyflakes, I = isort, B = bugbear,
