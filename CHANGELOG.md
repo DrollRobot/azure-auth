@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `cache="disk"` and `delete_cache()` work on Linux, keeping the tokens in the desktop's
+  keyring. Install the `disk-cache` extra (`azure-auth[disk-cache]`) to use them.
+- `AuthContext(keyring_unlock_prompt=False)` raises the new `KeyringLocked` instead of showing
+  the keyring's unlock prompt (Linux).
+
+### Changed
+
+- On Linux, a disk cache written by an earlier version, through PyGObject, is not read. Sign
+  in again.
+
 ## [0.14.0] - 2026-11-27 - Disk cache reminder and delete_cache()
 
 ### Added

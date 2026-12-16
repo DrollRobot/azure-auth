@@ -63,8 +63,9 @@ await graph.login()  # opens the browser now, unless the cache has a usable toke
 
 ## Keep the sign-in between runs
 
-`cache="disk"` saves tokens to an encrypted file, so the next run signs in without a prompt.
-The file is written when the process exits. To write it sooner, so that a killed process
+`cache="disk"` saves tokens encrypted on disk, so the next run signs in without a prompt. On
+Linux it needs the `disk-cache` extra ([token cache](token-cache.md#linux-the-disk-cache-extra-and-the-keyring)).
+The cache is written when the process exits. To write it sooner, so that a killed process
 doesn't lose the sign-in, call `flush_cache()`:
 
 ```python
@@ -213,7 +214,8 @@ except AuthError as error:
 | `AuthError`, another account | Someone other than `username` signed in. |
 | `AccountSelectionRequired` | Two cached accounts match `username`. |
 | `BrokerUnavailable` | The broker failed, with `broker_fallback=False`. |
-| `CacheEncryptionUnavailable` | `cache="disk"` cannot be encrypted on this platform. |
+| `CacheEncryptionUnavailable` | `cache="disk"` cannot be encrypted on this platform. On Linux: the `disk-cache` extra is not installed, or no keyring answers. |
+| `KeyringLocked` | Linux: the keyring is locked, and the unlock prompt was dismissed, not answered, or turned off with `keyring_unlock_prompt=False`. |
 
 After any of these, the context doesn't open the browser again by itself. See
 [errors](errors.md) for the fields every error carries.

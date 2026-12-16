@@ -4,6 +4,12 @@ Two caches exist: an in-memory cache that dies with the process, and an encrypte
 disk. There is deliberately no unencrypted disk cache. When the platform cannot encrypt,
 asking for a disk cache raises instead of quietly doing something weaker.
 
+Where the disk cache keeps its tokens depends on the platform. On Windows they are in the cache
+file, encrypted with DPAPI. On macOS they are in the Keychain, through msal-extensions. On Linux
+they are in the Secret Service keyring (GNOME Keyring, KWallet), through ``secretstorage``,
+which the ``disk-cache`` extra installs (:class:`_SecretServicePersistence`). On macOS and Linux
+the cache file holds no token.
+
 Every context in a process that names the same disk cache file gets the same cache object
 (:class:`DiskTokenCache`), and its threads take turns at it. It keeps its changes in memory
 and writes the file when asked (:meth:`DiskTokenCache.flush`, which
@@ -11,11 +17,10 @@ and writes the file when asked (:meth:`DiskTokenCache.flush`, which
 holds the tokens, each write builds the new file beside the old one and renames it into
 place, so a process stopped mid-write leaves the old file whole.
 
-Two more things, on Windows only, where the file holds the tokens: a reminder, a shortcut put
-where a person will see it, opening the folder that holds the cache
-(``AuthContext(cache_reminder=)``), so a sign-in on disk is not forgotten; and
-:func:`delete_cache`, which deletes the tokens and the file. Elsewhere the tokens are in the
-Keychain or libsecret, which deleting the folder would leave alone.
+A reminder, on Windows only: a shortcut put where a person will see it, opening the folder that
+holds the cache (``AuthContext(cache_reminder=)``), so a sign-in on disk is not forgotten.
+Elsewhere the folder holds no token. :func:`delete_cache` deletes the tokens and the file, on
+Windows and Linux. On macOS the tokens are in the Keychain, which it does not reach.
 """
 
 from __future__ import annotations
@@ -24,18 +29,23 @@ import atexit
 import contextlib
 import logging
 import os
+import sys
 import threading
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import msal
 import msal_extensions
 import platformdirs
 from msal_extensions.persistence import PersistenceDecryptionError
 
-from azure_auth.auth.errors import CacheEncryptionUnavailable, CacheFileEmpty
+from azure_auth.auth.errors import CacheEncryptionUnavailable, CacheFileEmpty, KeyringLocked
+
+if TYPE_CHECKING:
+    from secretstorage import Collection
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +64,15 @@ _IN_USE_ATTEMPTS = 20
 _IN_USE_WAIT = 0.05
 # The reminder's file name, when the reminder is given as a folder.
 _REMINDER_NAME = "AZURE-AUTH_MSAL_CACHE_DELETEME.url"
-# The reminder and delete_cache() are for Windows only. A constant, not a sys.platform test,
-# so tests can change it, and mypy checks both branches on every platform.
+# The reminder is for Windows only, and delete_cache() for Windows and Linux. On Linux the disk
+# cache keeps its tokens in the Secret Service keyring. Constants, not sys.platform tests, so
+# tests can change them, and mypy checks every branch on every platform.
 _WINDOWS = os.name == "nt"
+_LINUX = sys.platform.startswith("linux")
+# How long the keyring's unlock prompt waits for the person, as a browser sign-in does.
+_UNLOCK_TIMEOUT_SECONDS = 120.0
+# The Linux cache file holds only a random marker, replaced at each write. Read no more of it.
+_MARKER_BYTES = 64
 
 # The disk caches this process has opened, by the file's full path, so every context naming
 # a file shares one copy of it in memory.
@@ -84,6 +100,168 @@ class _AtomicDpapiPersistence(msal_extensions.FilePersistenceWithDataProtection)
         temp = location + _TEMP_SUFFIX
         msal_extensions.FilePersistenceWithDataProtection(temp).save(content)
         _replace(temp, location)
+
+
+class _SecretServicePersistence:
+    """Linux: the serialized cache as one item in the Secret Service keyring.
+
+    The keyring daemon (GNOME Keyring, or KWallet) encrypts the items it stores on disk, and
+    unlocks them when the person logs in to the desktop. The item is found by its attributes:
+    this package's name and the cache file's full path, so each cache file has an item of its
+    own. ``secretstorage`` talks to the daemon over the session bus; it is pure Python, so the
+    ``disk-cache`` extra installs no system package.
+
+    The cache file holds no token. Each write replaces it with a new random marker, so another
+    process sees the write: :class:`DiskTokenCache` compares the file's modification time, size
+    and marker. The size never changes, and two writes in one tick of the file system's clock
+    leave the same modification time, so without the marker such a write would go unseen.
+
+    Each call opens its own connection to the session bus and closes it again, so a keyring
+    daemon restarted while the process runs is found again. Each call also checks that the
+    keyring is unlocked: it can be locked while the process runs.
+
+    Attributes:
+        unlock_prompt: When the keyring is locked, True shows the desktop's unlock prompt, and
+            False raises :class:`KeyringLocked` at once.
+    """
+
+    is_encrypted = True
+
+    def __init__(self, location: str, unlock_prompt: bool) -> None:
+        """Find the keyring, unlocking it if it is locked.
+
+        Args:
+            location: The cache file's full path.
+            unlock_prompt: What to do when the keyring is locked (:attr:`unlock_prompt`).
+
+        Raises:
+            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, or no Secret
+                Service answers on the session bus.
+            KeyringLocked: If the keyring is locked and stays locked.
+        """
+        self._location = location
+        self.unlock_prompt = unlock_prompt
+        self._attributes = {"application": _APP_NAME, "cache_file": location}
+        self._label = f"azure-auth token cache ({location})"
+        # Fail here, when the cache is opened, rather than at the first token.
+        with self._collection():
+            pass
+
+    def get_location(self) -> str:
+        """Return the cache file's full path."""
+        return self._location
+
+    def load(self) -> str | None:
+        """Read the serialized cache from the keyring.
+
+        Returns:
+            The serialized cache, or None when the keyring has no item for this file, such as
+            when a person deleted it in the keyring's own tool.
+
+        Raises:
+            CacheEncryptionUnavailable: If the keyring cannot be reached.
+            KeyringLocked: If the keyring is locked and stays locked.
+        """
+        with self._collection() as collection:
+            for item in collection.search_items(self._attributes):
+                return item.get_secret().decode("utf-8")
+        return None
+
+    def save(self, content: str) -> None:
+        """Write the serialized cache to the keyring, then a new marker to the cache file.
+
+        Args:
+            content: The serialized cache.
+
+        Raises:
+            CacheEncryptionUnavailable: If the keyring cannot be reached.
+            KeyringLocked: If the keyring is locked and stays locked.
+        """
+        with self._collection() as collection:
+            collection.create_item(
+                self._label, self._attributes, content.encode("utf-8"), replace=True
+            )
+        temp = self._location + _TEMP_SUFFIX
+        Path(temp).write_text(uuid.uuid4().hex, encoding="ascii")
+        _replace(temp, self._location)
+
+    def delete_secret(self) -> None:
+        """Delete this file's item from the keyring, if it is there.
+
+        Raises:
+            CacheEncryptionUnavailable: If the keyring cannot be reached.
+            KeyringLocked: If the keyring is locked and stays locked.
+        """
+        with self._collection() as collection:
+            for item in list(collection.search_items(self._attributes)):
+                item.delete()
+
+    @contextlib.contextmanager
+    def _collection(self) -> Iterator[Collection]:
+        """Connect to the keyring's default collection, unlocked, for one call.
+
+        Yields:
+            The default collection, usually the login keyring.
+
+        Raises:
+            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, or the keyring
+                cannot be reached.
+            KeyringLocked: If the keyring is locked and stays locked.
+        """
+        try:
+            import secretstorage
+        except ImportError as exc:
+            raise CacheEncryptionUnavailable(
+                "cache='disk' on Linux needs the disk-cache extra, which keeps the tokens in "
+                "the desktop's keyring: install azure-auth[disk-cache]. "
+                "Use cache='memory' instead."
+            ) from exc
+        try:
+            with contextlib.closing(secretstorage.dbus_init()) as connection:
+                collection = secretstorage.get_default_collection(connection)
+                if collection.is_locked():
+                    self._unlock(collection)
+                yield collection
+        except secretstorage.LockedException as exc:
+            # Locked between the check and the call.
+            raise KeyringLocked(
+                f"The keyring holding the token cache {self._location} was locked while it "
+                "was being used."
+            ) from exc
+        except secretstorage.SecretStorageException as exc:
+            raise CacheEncryptionUnavailable(
+                f"Cannot use the keyring for the token cache {self._location}: {exc}. "
+                "Use cache='memory' instead."
+            ) from exc
+
+    def _unlock(self, collection: Collection) -> None:
+        """Unlock the locked keyring through the desktop's prompt, if allowed to.
+
+        Args:
+            collection: The locked default collection.
+
+        Raises:
+            KeyringLocked: If ``unlock_prompt`` is False, or the person dismissed the prompt
+                or did not answer it within ``_UNLOCK_TIMEOUT_SECONDS``.
+        """
+        if not self.unlock_prompt:
+            raise KeyringLocked(
+                f"The keyring holding the token cache {self._location} is locked, and "
+                "keyring_unlock_prompt=False, so no unlock prompt was shown."
+            )
+        try:
+            dismissed = collection.unlock(timeout=_UNLOCK_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise KeyringLocked(
+                f"The keyring's unlock prompt was not answered within "
+                f"{_UNLOCK_TIMEOUT_SECONDS:g} seconds, so the token cache {self._location} "
+                "cannot be used."
+            ) from exc
+        if dismissed:
+            raise KeyringLocked(
+                f"The keyring's unlock prompt was dismissed, so the token cache "
+                f"{self._location} cannot be used."
+            )
 
 
 def _while_in_use(action: Callable[[], None]) -> None:
@@ -173,9 +351,11 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
         super().__init__()
         self._persistence = persistence
         self._lock_location = persistence.get_location() + _LOCK_SUFFIX
+        # On Linux the file holds a marker each write replaces, part of the file's stamp.
+        self._marked = isinstance(persistence, _SecretServicePersistence)
         # The file as this object last read or wrote it (:func:`_stamp`), to notice another
         # process's write.
-        self._file_stamp: tuple[int, int] | None = None
+        self._file_stamp: tuple[int, int, bytes] | None = None
         # The changes applied in memory and not yet written, in order: modify()'s arguments.
         self._pending: list[tuple[str, dict[str, Any], dict[str, Any] | None]] = []
 
@@ -183,6 +363,13 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
     def path(self) -> str:
         """The cache file."""
         return str(self._persistence.get_location())
+
+    @property
+    def keyring_unlock_prompt(self) -> bool | None:
+        """On Linux, whether a locked keyring shows the unlock prompt; elsewhere None."""
+        if isinstance(self._persistence, _SecretServicePersistence):
+            return self._persistence.unlock_prompt
+        return None
 
     def modify(
         self,
@@ -231,7 +418,7 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
             with msal_extensions.CrossPlatLock(self._lock_location):
                 self._reload_if_changed()
                 self._persistence.save(self.serialize())
-                self._file_stamp = _stamp(self.path)
+                self._file_stamp = _stamp(self.path, self._marked)
             self._pending.clear()
 
     def delete(self) -> None:
@@ -239,20 +426,25 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
 
         The file is first overwritten with an empty cache, so it holds no token even should
         the delete then fail, then deleted with the temporary file a stopped write may have
-        left beside it. The copy in memory and the unwritten changes go too, so no later
-        flush, the one at exit included, writes the old tokens back. The object stays the
-        cache of every context holding it: tokens they get afterwards are written as usual.
+        left beside it. On Linux the keyring item goes too, before the file. The copy in
+        memory and the unwritten changes go too, so no later flush, the one at exit included,
+        writes the old tokens back. The object stays the cache of every context holding it:
+        tokens they get afterwards are written as usual.
 
         Takes msal's lock, then the file lock, in the order :meth:`flush` does, so the two
         cannot deadlock.
 
         Raises:
             OSError: If the file could not be overwritten or deleted.
+            CacheEncryptionUnavailable: On Linux, if the keyring cannot be reached.
+            KeyringLocked: On Linux, if the keyring is locked and stays locked.
         """
         with self._lock:
             with msal_extensions.CrossPlatLock(self._lock_location):
                 if os.path.exists(self.path):
                     self._persistence.save(msal.SerializableTokenCache().serialize())
+                if isinstance(self._persistence, _SecretServicePersistence):
+                    self._persistence.delete_secret()
                 for leftover in (self.path, self.path + _TEMP_SUFFIX):
                     _delete(leftover)
             self.deserialize(None)
@@ -268,7 +460,7 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
             PersistenceDecryptionError: msal-extensions' own, for any other file that cannot be
                 decrypted, such as one encrypted under another Windows account.
         """
-        stamp = _stamp(self.path)
+        stamp = _stamp(self.path, self._marked)
         if stamp is None or stamp == self._file_stamp:
             return  # No file yet, which the first flush creates, or the file as last seen.
         try:
@@ -288,23 +480,31 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
             super().modify(*change)
 
 
-def _stamp(path: str) -> tuple[int, int] | None:
-    """Describe a file as last written: its modification time and size.
+def _stamp(path: str, marked: bool = False) -> tuple[int, int, bytes] | None:
+    """Describe a file as last written: its modification time, size and, on Linux, marker.
 
     Two writes within one tick of the file system's clock, about 15 ms on Windows, get the same
-    modification time; the size tells them apart when a token was added or dropped.
+    modification time; the size tells them apart when a token was added or dropped. On Linux
+    the file holds no token and its size never changes, so the random marker each write puts
+    in it tells the writes apart (:class:`_SecretServicePersistence`).
 
     Args:
         path: The file.
+        marked: Read the file's marker, the Linux cache file's only content.
 
     Returns:
-        The modification time in nanoseconds and the size in bytes, or None for no file.
+        The modification time in nanoseconds, the size in bytes and the marker (empty when not
+        ``marked``), or None for no file.
     """
     try:
         status = os.stat(path)
+        marker = b""
+        if marked:
+            with open(path, "rb") as file:
+                marker = file.read(_MARKER_BYTES)
     except OSError:
         return None
-    return (status.st_mtime_ns, status.st_size)
+    return (status.st_mtime_ns, status.st_size, marker)
 
 
 def _flush_open_caches() -> None:
@@ -336,6 +536,7 @@ def build_cache(
     kind: CacheKind,
     cache_path: str | Path | None = None,
     cache_reminder: str | Path | None = None,
+    keyring_unlock_prompt: bool = True,
 ) -> Any:
     """Create the MSAL token cache for an :class:`~azure_auth.AuthContext`.
 
@@ -349,6 +550,10 @@ def build_cache(
             ``AZURE-AUTH_MSAL_CACHE_DELETEME.url``. ``~`` is expanded, missing folders are
             created, and a file already there is replaced. Placed after the cache is opened,
             so a cache that cannot be opened leaves no shortcut to nothing.
+        keyring_unlock_prompt: Linux only, with ``disk``: when the keyring holding the tokens
+            is locked, True shows the desktop's unlock prompt, and False raises
+            :class:`KeyringLocked`. Checked when the cache is opened and at each read and write
+            of the keyring. Ignored elsewhere.
 
     Returns:
         An ``msal.TokenCache`` (or subclass) instance. A memory cache is new on every call; a
@@ -357,9 +562,12 @@ def build_cache(
 
     Raises:
         CacheEncryptionUnavailable: If ``kind`` is ``disk`` and the platform cannot encrypt
-            the file (for example Linux without libsecret).
+            the file: on Linux, without the ``disk-cache`` extra or a keyring.
+        KeyringLocked: On Linux, if the keyring is locked and stays locked.
         ValueError: If ``kind`` is not a known cache kind, or ``cache_reminder`` is given off
-            Windows or with ``memory``. Raised before anything is opened or written.
+            Windows or with ``memory``, raised before anything is opened or written. On Linux,
+            also if the file's cache is already open in this process with the other
+            ``keyring_unlock_prompt``: contexts naming one file share one cache object.
         FileExistsError: If a directory stands where the shortcut's file would go.
     """
     if kind not in ("memory", "disk"):
@@ -368,7 +576,7 @@ def build_cache(
         if not _WINDOWS:
             raise ValueError(
                 "cache_reminder is only available on Windows. Elsewhere the tokens are kept "
-                "in the Keychain or libsecret, not in the folder a reminder would open."
+                "in the Keychain or the keyring, not in the folder a reminder would open."
             )
         if kind != "disk":
             raise ValueError("cache_reminder needs cache='disk'; a memory cache is not on disk")
@@ -382,18 +590,27 @@ def build_cache(
     with _disk_caches_guard:
         cache = _disk_caches.get(key)
         if cache is None:
-            cache = _disk_caches[key] = _open_disk_cache(path)
+            cache = _disk_caches[key] = _open_disk_cache(path, keyring_unlock_prompt)
+        elif cache.keyring_unlock_prompt not in (None, keyring_unlock_prompt):
+            raise ValueError(
+                f"The token cache {path} is already open in this process with "
+                f"keyring_unlock_prompt={cache.keyring_unlock_prompt}. Contexts naming one "
+                "cache file share one cache, so they must give the same keyring_unlock_prompt."
+            )
     if cache_reminder is not None:
         _place_reminder(path, Path(cache_reminder))
     return cache
 
 
-def delete_cache(cache_path: str | Path | None = None) -> None:
-    """Delete the encrypted disk cache: the file, and every token of it in this process.
+def delete_cache(
+    cache_path: str | Path | None = None, *, keyring_unlock_prompt: bool = True
+) -> None:
+    """Delete the encrypted disk cache: its tokens, its file, and every token of it in this process.
 
-    For when the sign-in it holds is no longer wanted, such as when testing ends. The file is
-    overwritten with an empty cache first, so it holds no token even should the delete fail,
-    then deleted, with the temporary file a stopped write may have left beside it. Contexts in
+    For when the sign-in it holds is no longer wanted, such as when testing ends. On Windows the
+    file is overwritten with an empty cache first, so it holds no token even should the delete
+    fail, then deleted, with the temporary file a stopped write may have left beside it. On
+    Linux the keyring item holding the tokens is emptied and deleted, then the file. Contexts in
     this process sharing the cache lose its tokens too, so none writes them back; what they
     sign in to afterwards is written as usual. No cache to delete is not an error.
 
@@ -401,25 +618,31 @@ def delete_cache(cache_path: str | Path | None = None) -> None:
     at its next write: stop it first. And a context keeps the access tokens it holds in its
     own memory until they expire.
 
-    Windows only: there the file holds the tokens.
+    Windows and Linux only. On macOS the tokens are in the Keychain, which this does not reach.
 
     Args:
         cache_path: The cache file, as given to ``AuthContext(cache_path=)``. Defaults to
             :func:`default_cache_path`.
+        keyring_unlock_prompt: Linux only: when the keyring is locked, True shows the
+            desktop's unlock prompt, and False raises :class:`KeyringLocked`. Give the same
+            value as the contexts in this process using the cache. Ignored elsewhere.
 
     Raises:
-        NotImplementedError: Off Windows, before anything is opened. Elsewhere the tokens are
-            kept in the Keychain or libsecret, which this does not reach.
-        CacheEncryptionUnavailable: If DPAPI cannot be used, so the cache cannot be opened.
+        NotImplementedError: On macOS, before anything is opened.
+        CacheEncryptionUnavailable: If the cache cannot be opened: DPAPI cannot be used, or on
+            Linux there is no ``disk-cache`` extra or no keyring.
+        KeyringLocked: On Linux, if the keyring is locked and stays locked.
+        ValueError: On Linux, if the cache is open in this process with the other
+            ``keyring_unlock_prompt``.
         OSError: If the file could not be overwritten or deleted. A file another process is
             reading is tried again for about a second.
     """
-    if not _WINDOWS:
+    if not (_WINDOWS or _LINUX):
         raise NotImplementedError(
-            "delete_cache() is only available on Windows. Elsewhere the tokens are kept in the "
-            "Keychain or libsecret, which it does not reach."
+            "delete_cache() is only available on Windows and Linux. On macOS the tokens are "
+            "kept in the Keychain, which it does not reach."
         )
-    build_cache("disk", cache_path).delete()
+    build_cache("disk", cache_path, keyring_unlock_prompt=keyring_unlock_prompt).delete()
 
 
 def _reminder_file(target: Path) -> Path:
@@ -464,19 +687,24 @@ def _place_reminder(cache_path: Path, reminder: Path) -> Path:
     return link
 
 
-def _open_disk_cache(path: Path) -> DiskTokenCache:
+def _open_disk_cache(path: Path, keyring_unlock_prompt: bool) -> DiskTokenCache:
     """Open the encrypted disk cache at a file, creating its directory.
 
     Args:
         path: The cache file.
+        keyring_unlock_prompt: Linux only: what to do when the keyring is locked.
 
     Returns:
         The cache.
 
     Raises:
         CacheEncryptionUnavailable: If the platform cannot encrypt the file.
+        KeyringLocked: On Linux, if the keyring is locked and stays locked.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+    if _LINUX:
+        # The full path, so every name for the file finds the same keyring item.
+        return DiskTokenCache(_SecretServicePersistence(str(path.resolve()), keyring_unlock_prompt))
     try:
         persistence = msal_extensions.build_encrypted_persistence(str(path))
     except Exception as exc:
@@ -490,7 +718,7 @@ def _open_disk_cache(path: Path) -> DiskTokenCache:
             "Use cache='memory' instead."
         )
     if isinstance(persistence, msal_extensions.FilePersistenceWithDataProtection):
-        # Windows: the file holds the tokens, so it is replaced whole. Elsewhere the tokens are
-        # in the keychain or libsecret, and the file only carries the time of the last write.
+        # Windows: the file holds the tokens, so it is replaced whole. On macOS the tokens are
+        # in the Keychain, and the file only carries the time of the last write.
         persistence = _AtomicDpapiPersistence(str(path))
     return DiskTokenCache(persistence)

@@ -148,6 +148,16 @@ class CacheEncryptionUnavailable(AuthError):
     """An encrypted disk cache was requested but this platform cannot encrypt it."""
 
 
+class KeyringLocked(CacheEncryptionUnavailable):
+    """Linux only: the keyring that holds the disk cache is locked, and was not unlocked.
+
+    Raised when ``keyring_unlock_prompt=False`` and the keyring is locked, or when the person
+    dismissed the desktop's unlock prompt or did not answer it. Catch it to handle a locked
+    keyring alone, or catch :class:`CacheEncryptionUnavailable` to handle it together with no
+    keyring at all.
+    """
+
+
 class CacheFileEmpty(AuthError):
     """The disk cache file is there but holds nothing, so it cannot be decrypted.
 

@@ -388,6 +388,7 @@ class AuthContext:
         cache: CacheKind = "memory",
         cache_path: str | Path | None = None,
         cache_reminder: str | Path | None = None,
+        keyring_unlock_prompt: bool = True,
         broker: bool = False,
         broker_fallback: bool = True,
         browser_timeout: float = _DEFAULT_BROWSER_TIMEOUT_SECONDS,
@@ -443,8 +444,11 @@ class AuthContext:
                 application's. Fails as :class:`ManagedIdentityUnavailable` off Azure, and
                 never falls back. Reaches this tenant only: :meth:`get_tenant_context` refuses
                 any other.
-            cache: ``memory`` (default) or ``disk`` for an encrypted cache file, written by
-                :meth:`flush_cache` and when the process exits.
+            cache: ``memory`` (default) or ``disk`` for an encrypted cache, written by
+                :meth:`flush_cache` and when the process exits. On Windows the tokens are in
+                the cache file, encrypted with DPAPI. On macOS they are in the Keychain. On
+                Linux they are in the desktop's keyring, and ``disk`` needs the ``disk-cache``
+                extra (``azure-auth[disk-cache]``).
             cache_path: Location of the disk cache. Defaults to the per-user cache directory.
             cache_reminder: Windows only, with ``cache="disk"``: where to put a shortcut that
                 opens the folder holding the cache file, so the sign-in on disk is not
@@ -453,6 +457,12 @@ class AuthContext:
                 ``AZURE-AUTH_MSAL_CACHE_DELETEME.url``. ``~`` is expanded, missing folders are
                 created, and the shortcut is written again each time a context is created.
                 :func:`~azure_auth.delete_cache` deletes the cache.
+            keyring_unlock_prompt: Linux only, with ``cache="disk"``: when the keyring holding
+                the tokens is locked, True (default) shows the desktop's unlock prompt, and
+                False raises :class:`KeyringLocked`, so the caller can handle it its own way.
+                Checked when the context is created and each time the cache reads or writes the
+                keyring. Contexts in one process naming the same cache file must give the same
+                value. Ignored on Windows and macOS.
             broker: Use the Windows authentication broker (WAM) for user sign-in. Needs the
                 ``broker`` extra. Turns on the broker's PII logging, for the whole process, so
                 its errors carry Entra's reason. The broker's DEBUG log records (logger
@@ -486,9 +496,12 @@ class AuthContext:
                 neither ``tenant`` nor ``cloud``, or both, or any sign-in argument, or
                 ``cloud`` is given for another flow, or ``managed_identity_client_id`` is not
                 a GUID or is given with ``managed_identity=True``, or ``cache_reminder`` is
-                given off Windows or with ``cache='memory'``.
+                given off Windows or with ``cache='memory'``, or, on Linux, another context in
+                this process uses the same cache file with the other ``keyring_unlock_prompt``.
             FileExistsError: If a directory stands where ``cache_reminder``'s file would go.
             CacheEncryptionUnavailable: If ``cache='disk'`` cannot be encrypted here.
+            KeyringLocked: On Linux, with ``cache='disk'``, if the keyring is locked and stays
+                locked.
             CertificateUnavailable: If a PFX archive cannot be read.
             TenantNotFound: If the lookup finds no such tenant.
             AmbiguousTenant: If the lookup finds a different tenant in each of two clouds;
@@ -568,7 +581,7 @@ class AuthContext:
             client_id=client_id,
             username=username,
             credential=credential,
-            cache=build_cache(cache, cache_path, cache_reminder),
+            cache=build_cache(cache, cache_path, cache_reminder, keyring_unlock_prompt),
             broker=broker,
             broker_fallback=broker_fallback,
             browser_timeout=browser_timeout,

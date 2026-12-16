@@ -14,6 +14,7 @@ from azure_auth.auth.errors import (
     CertificateUnavailable,
     ConsentRequired,
     InteractionRequired,
+    KeyringLocked,
     ManagedIdentityUnavailable,
     TenantNotFound,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "CertificateUnavailable",
     "ConsentRequired",
     "InteractionRequired",
+    "KeyringLocked",
     "ManagedIdentityUnavailable",
     "Tenant",
     "TenantNotFound",

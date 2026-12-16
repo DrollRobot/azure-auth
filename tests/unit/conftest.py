@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from collections.abc import Iterator
 
 import pytest
@@ -20,6 +22,25 @@ from tests.identity import (
     app_service_answer,
     imds_answer,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_real_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every unit test away from the real Linux keyring.
+
+    The disk cache then takes the msal-extensions path, whatever the platform, which the tests
+    replace with plain files. A test that reaches ``secretstorage`` anyway fails: unit tests
+    must not leave items in the keyring of the person running them. The Linux tests use a fake
+    keyring of their own (``tests/unit/test_secret_service_cache.py``), which replaces this.
+    """
+
+    def refuse() -> None:
+        raise RuntimeError("a unit test tried to use the real keyring")
+
+    poisoned = types.ModuleType("secretstorage")
+    poisoned.dbus_init = refuse  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "secretstorage", poisoned)
+    monkeypatch.setattr("azure_auth.auth.cache._LINUX", False)
 
 
 @pytest.fixture(autouse=True)

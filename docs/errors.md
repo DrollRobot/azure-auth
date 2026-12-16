@@ -12,6 +12,7 @@ AuthError(error, error_codes, suberror, correlation_id, trace_id, claims)
 |-- AccountSelectionRequired
 |-- CertificateUnavailable
 |-- CacheEncryptionUnavailable
+|   `-- KeyringLocked
 |-- CacheFileEmpty(path)
 |-- BrokerUnavailable
 |-- ManagedIdentityUnavailable

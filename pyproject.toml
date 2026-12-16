@@ -96,6 +96,9 @@ broker = [
     # 2026-11-20). Drop the marker once it does.
     "msal[broker]>=1.39.0; python_version < '3.15'",
 ]
+disk-cache = [
+    "secretstorage>=3.5.0 ; sys_platform == 'linux'",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
