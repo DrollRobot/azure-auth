@@ -146,6 +146,13 @@ Further rules:
   it raises `ConsentRequired` itself. That `ConsentRequired` counts as a partner failure, so
   the fallback must also catch it. The fallback therefore cannot live only in
   `AuthContext._acquire()`.
+- **Graph's `grant_when_possible=True`.** When the scope check finds a missing scope, the client
+  first tries to add it to the application's grant, through the partner account. The requests
+  that read and change the grant do not fix the account for the client. If the application
+  lacks `DelegatedPermissionGrant.ReadWrite.All` in the customer tenant, or the grant cannot be
+  read or changed, the context signs in as `username`. If the grant was changed but no token
+  carries the new scope yet, the client raises `ConsentRequired`, as today, and no fallback
+  happens: a later request through the partner account succeeds.
 - **Requests on the context itself.** `acquire_token()` and `login()` called on the customer
   context, not through a client, keep one choice for each client id. Otherwise each such call
   would try the partner sign-in again.
