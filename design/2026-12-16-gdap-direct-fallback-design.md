@@ -153,6 +153,18 @@ Further rules:
   already uses the partner account, they raise `ValueError`, because the account would
   change.
 
+### Which account a client uses
+
+A fallback succeeds without an error, so the caller needs a way to read which account each
+client's tokens are issued to. Otherwise a GDAP failure that an admin must fix (no
+relationship, a missing role, missing consent) stays hidden.
+
+- `AuthContext.username_for(client) -> str | None` returns the username of the account that
+  the client's tokens are issued to. It returns `None` before the client's first token.
+- On a context without a fallback it returns the context's `username`, so callers can use it
+  on any context.
+- The async view has the same method.
+
 ### One account for every client
 
 ```python
