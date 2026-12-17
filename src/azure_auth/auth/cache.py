@@ -164,7 +164,9 @@ class _SecretServicePersistence:
         """
         with self._collection() as collection:
             for item in collection.search_items(self._attributes):
-                return item.get_secret().decode("utf-8")
+                # Typed here: where secretstorage is not installed, mypy sees the item as Any.
+                secret: bytes = item.get_secret()
+                return secret.decode("utf-8")
         return None
 
     def save(self, content: str) -> None:
