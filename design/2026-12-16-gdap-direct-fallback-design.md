@@ -196,7 +196,18 @@ relationship, a missing role, missing consent) stays hidden.
   the client's tokens are issued to. It returns `None` before the client's first token.
 - On a context without a fallback it returns the context's `username`, so callers can use it
   on any context.
-- The async view has the same method.
+- `AuthContext.partner_error_for(client) -> AuthError | None` returns the error that sent the
+  client to the customer sign-in, as an exception object. A caller can format it itself or
+  tell the admin what to fix. It returns `None` for a client that uses the partner account,
+  before the client's first token, and on a context without a fallback.
+  - After `login_all()` moved every client to the customer account, it returns, for every
+    client, the error of the client that the partner sign-in failed for.
+  - When the context never tries the partner sign-in because the customer is in another cloud,
+    it returns an `AuthError` that says so.
+- Right before the customer sign-in opens a window, azure-auth logs the partner error at INFO,
+  with the customer account's username. The line is logged on the thread that opens the
+  window, so whatever the caller attaches to log records on that thread applies to it.
+- The async view has the same methods.
 
 ### One account for every client
 
@@ -256,9 +267,10 @@ sign-in windows open.
 
 ### When both sign-ins fail
 
-The context raises the customer sign-in's error. The partner sign-in's error is attached to it,
-and the message gives both reasons: `partner: <why>; customer: <why>`. Without `username=`,
-errors are the same as today.
+The context raises the customer sign-in's error. Its `partner_error` attribute holds the
+partner sign-in's error, as an exception object, so a caller can format each error itself.
+The message gives both reasons: `partner: <why>; customer: <why>`. Without `username=`,
+errors are the same as today, and `partner_error` is `None`.
 
 ### The customer's cloud
 
@@ -308,7 +320,8 @@ So the context must know its cloud before any client is built, and it cannot cha
   tenant has consented to, or the partner sign-in shows a consent screen. For Graph,
   `DelegatedAdminRelationship.Read.All` is one choice; for the other clients, the resource's
   default scope.
-- How the partner error is attached to the raised error.
-- What is logged, and at which level.
+- Whether `partner_error` is on `AuthError` itself or on a subclass, and whether the partner
+  error is also the raised error's `__cause__`.
+- What else is logged, and at which level.
 - Live tests: which customer tenants show each failure (no GDAP relationship, missing consent,
   a sign-in that is too old). `tests/live/test_gdap.py` holds the current GDAP live tests.
