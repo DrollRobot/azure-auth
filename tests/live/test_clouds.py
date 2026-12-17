@@ -155,11 +155,22 @@ def test_a_name_that_is_a_tenant_in_two_clouds_is_ambiguous(
     tenant: str, clouds: set[Cloud]
 ) -> None:
     with pytest.raises(AmbiguousTenant) as caught:
-        Tenant.lookup(tenant)
+        Tenant.lookup(tenant, clouds=clouds)
 
     found = {candidate.cloud: candidate.id for candidate in caught.value.candidates}
     assert set(found) == clouds
     print(f"{tenant}: { ({cloud.name: guid for cloud, guid in found.items()}) }")
+
+
+def test_without_china_a_name_in_china_and_another_cloud_is_the_other_clouds_tenant() -> None:
+    # The China host is asked only when China is named, so it cannot make the name ambiguous.
+    tenant, _ = AMBIGUOUS_TENANTS["domain"]
+    transport = _Blocking()
+
+    found = Tenant.lookup(tenant, transport=transport)
+
+    assert found.cloud is COMMERCIAL
+    assert "login.chinacloudapi.cn" not in transport.asked
 
 
 @pytest.mark.parametrize(
@@ -191,9 +202,9 @@ class _Blocking(httpx2.HTTPTransport):
 
 
 def test_a_tenant_is_found_when_a_host_cannot_be_reached() -> None:
-    # From a network that blocks the China host, a commercial tenant is still found.
+    # From a network that blocks the US government host, a commercial tenant is still found.
     domain, cloud, _ = REFERENCE_TENANTS["commercial"]
-    transport = _Blocking("login.chinacloudapi.cn")
+    transport = _Blocking("login.microsoftonline.us")
 
     tenant = Tenant.lookup(domain, transport=transport)
 
@@ -205,13 +216,13 @@ def test_a_tenant_is_found_when_a_host_cannot_be_reached() -> None:
 def test_a_tenant_behind_a_host_that_cannot_be_reached_is_an_error_not_a_miss() -> None:
     # Only the US government host answers, and it does not know China tenants.
     domain, _, _ = REFERENCE_TENANTS["china"]
-    transport = _Blocking("login.microsoftonline.com", "login.chinacloudapi.cn")
+    transport = _Blocking("login.microsoftonline.com")
 
     with pytest.raises(NetworkError, match="could not be reached") as caught:
         Tenant.lookup(domain, transport=transport)
 
     assert not isinstance(caught.value, TenantNotFound)
-    assert len(transport.blocked) == 2
+    assert len(transport.blocked) == 1
 
 
 def test_no_host_answering_in_time_is_an_error() -> None:
@@ -251,7 +262,8 @@ def test_the_named_clouds_own_host_decides_when_another_cannot_be_reached() -> N
         Tenant.lookup(missing, CHINA, transport=transport)
 
     assert not isinstance(caught.value, TenantNotFound)
-    assert len(transport.blocked) == 2
+    # The China host is asked only by the lookup that names China.
+    assert len(transport.blocked) == 1
 
 
 def test_a_context_asks_only_the_clouds_it_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -272,10 +284,10 @@ def test_a_context_asks_only_the_clouds_it_is_given(monkeypatch: pytest.MonkeyPa
     AuthContext(commercial, username=f"nobody@{commercial}")
 
     assert (auth.tenant.domain, customer.tenant.domain) == (commercial, gcc)
-    # The context's own lookup and the customer's asked one host; the default asked three.
+    # The context's own lookup and the customer's asked one host; the default asked two.
     assert transport.asked[:2] == ["login.microsoftonline.com"] * 2
     assert sorted(transport.asked[2:]) == sorted(
-        ["login.microsoftonline.com", "login.microsoftonline.us", "login.chinacloudapi.cn"]
+        ["login.microsoftonline.com", "login.microsoftonline.us"]
     )
 
 
@@ -399,7 +411,7 @@ def test_a_context_for_an_ambiguous_name_takes_the_tenant_looked_up_in_its_cloud
 ) -> None:
     # The name is a tenant in each cloud; looking it up in one says which is meant.
     with pytest.raises(AmbiguousTenant):
-        AuthContext(tenant, username="nobody@example.invalid")
+        AuthContext(tenant, username="nobody@example.invalid", lookup_clouds=clouds)
     for cloud in clouds:
         auth = AuthContext(Tenant.lookup(tenant, cloud), username="nobody@example.invalid")
         assert auth.tenant.cloud is cloud

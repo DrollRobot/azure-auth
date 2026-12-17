@@ -22,8 +22,15 @@ One name can be a different tenant in each of two clouds, and each host then ans
 its own. A domain can be verified in a commercial tenant and in a China tenant
 (``21vianet.com``), and a GUID can be both a commercial and a US government tenant
 (``f8cdef31-a31e-4b4a-93e4-5f571e91255a``: the commercial host answers with the commercial
-one). So all three sign-in hosts are asked, and two answers are never merged unless they
+one). So more than one sign-in host is asked, and two answers are never merged unless they
 are the same tenant in the same cloud.
+
+By default the commercial and US government hosts are asked. The China host is asked only
+when the caller names China, in ``cloud`` or ``clouds``. Many networks cannot reach the China
+host, and each lookup would then wait for the full timeout. The commercial host still finds
+a China tenant by GUID or by domain name. A name that is a different tenant in China and in
+another cloud (``21vianet.com``) is then found only in the other cloud, without an
+:class:`AmbiguousTenant` error.
 
 The hosts are asked at the same time, so a lookup takes as long as the slowest answer. A
 host that cannot be reached (a network that blocks it, or a timeout) is skipped with a
@@ -45,7 +52,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from azure_auth.auth.errors import AmbiguousTenant, AuthError, TenantNotFound
-from azure_auth.clouds import CHINA, CLOUDS, COMMERCIAL, US_GOV, Cloud, get_cloud
+from azure_auth.clouds import CLOUDS, COMMERCIAL, US_GOV, Cloud, get_cloud
 from azure_auth.errors import NetworkError
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,9 +63,9 @@ _TENANT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 # Authorities that name no single tenant, so they have no GUID and nothing to look up.
 MULTI_TENANT_AUTHORITIES = frozenset({"common", "organizations", "consumers"})
 
-# The sign-in hosts asked unless the caller chooses; GCC High and DoD share US_GOV's. See the
-# module docstring for why every one of them is asked.
-_LOOKUP_CLOUDS: tuple[Cloud, ...] = (COMMERCIAL, US_GOV, CHINA)
+# The sign-in hosts asked unless the caller chooses; GCC High and DoD share US_GOV's. China is
+# left out: see the module docstring.
+_LOOKUP_CLOUDS: tuple[Cloud, ...] = (COMMERCIAL, US_GOV)
 
 
 def as_guid(value: str) -> str | None:
@@ -244,12 +251,12 @@ class Tenant:
         are asked, so no account, credential or permission is needed, and the tenant can be
         anybody's.
 
-        Every cloud's sign-in host is asked, one request each and all at once, because no
-        single host knows every tenant. A host that cannot be reached, or does not answer
-        within ``timeout``, is skipped with a warning (logger ``azure_auth.auth.tenant``)
-        and the others decide. A cloud the tenant cannot be in is left out with ``clouds``:
-        a network that blocks the China host then costs nothing instead of a timeout on
-        every lookup.
+        The commercial and US government sign-in hosts are asked by default, one request
+        each and all at once, because no single host knows every tenant. The China host is
+        asked only when ``cloud`` or ``clouds`` names China. A host that cannot be reached,
+        or does not answer within ``timeout``, is skipped with a warning (logger
+        ``azure_auth.auth.tenant``) and the others decide. A cloud the tenant cannot be in
+        is left out with ``clouds``, so a host that does not answer costs no timeout.
 
         Example:
             >>> tenant = Tenant.lookup("contoso.com")  # doctest: +SKIP
@@ -258,13 +265,14 @@ class Tenant:
 
         Args:
             name: Tenant id (GUID) or any verified domain name.
-            cloud: The cloud to find the tenant in. Only needed for a name that is a
-                different tenant in each of two clouds; GCC High and DoD share one directory,
-                so either finds the tenant there.
+            cloud: The cloud to find the tenant in. Needed for a name that is a different
+                tenant in each of two clouds. GCC High and DoD share one directory, so either
+                finds the tenant there. Without ``clouds``, this cloud's host is asked along
+                with the default ones.
             clouds: The clouds whose sign-in hosts are asked, as :class:`~azure_auth.Cloud`
                 constants or names (``Commercial``, ``USGov``, ``USGovDoD``, ``China``), in
-                the order to ask them. All of them by default. A tenant in a cloud left out
-                is found only if another cloud's host happens to know it.
+                the order to ask them. Commercial and US government by default. A tenant in
+                a cloud left out is found only if another cloud's host happens to know it.
             timeout: Timeout for each request, in seconds.
             transport: Custom ``httpx2`` transport, mainly for tests.
 
@@ -285,7 +293,7 @@ class Tenant:
         """
         if not _TENANT_PATTERN.fullmatch(name):
             raise ValueError(f"Not a tenant id or domain name: {name!r}")
-        asked = _lookup_clouds(clouds)
+        asked = _lookup_clouds(clouds, cloud)
         domain = None if as_guid(name) else name.lower()
         found: list[Tenant] = []
         unreached: dict[Cloud, httpx2.TransportError] = {}
@@ -342,11 +350,13 @@ class Tenant:
         return tenants[0]
 
 
-def _lookup_clouds(clouds: Iterable[Cloud | str] | None) -> tuple[Cloud, ...]:
+def _lookup_clouds(clouds: Iterable[Cloud | str] | None, cloud: Cloud | None) -> tuple[Cloud, ...]:
     """Resolve the clouds a lookup asks to one per sign-in host, in the order given.
 
     Args:
-        clouds: Clouds or cloud names, or ``None`` for every cloud.
+        clouds: Clouds or cloud names, or ``None`` for the default ones.
+        cloud: The cloud the lookup is to find the tenant in, or ``None``. With the default
+            clouds, its host is added when none of them has it.
 
     Returns:
         The clouds whose hosts are asked; of clouds sharing a host, the first named.
@@ -355,10 +365,13 @@ def _lookup_clouds(clouds: Iterable[Cloud | str] | None) -> tuple[Cloud, ...]:
         ValueError: If ``clouds`` is empty or names an unknown cloud.
     """
     if clouds is None:
-        return _LOOKUP_CLOUDS
+        hosts = {known.authority_host for known in _LOOKUP_CLOUDS}
+        if cloud is None or cloud.authority_host in hosts:
+            return _LOOKUP_CLOUDS
+        return (*_LOOKUP_CLOUDS, cloud)
     by_host: dict[str, Cloud] = {}
-    for cloud in clouds:
-        known = get_cloud(cloud)
+    for given in clouds:
+        known = get_cloud(given)
         by_host.setdefault(known.authority_host, known)
     if not by_host:
         raise ValueError("clouds names no cloud whose sign-in host to ask")
@@ -372,10 +385,8 @@ def _describe(asked: tuple[Cloud, ...]) -> str:
         asked: The clouds, from :func:`_lookup_clouds`.
 
     Returns:
-        ``any known cloud`` for the default, else the clouds by name.
+        The clouds by name.
     """
-    if asked == _LOOKUP_CLOUDS:
-        return "any known cloud"
     names = " or ".join(cloud.name for cloud in asked)
     return f"the {names} cloud" if len(asked) == 1 else f"the {names} clouds"
 

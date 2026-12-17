@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Linux, a disk cache written by an earlier version, through PyGObject, is not read. Sign
   in again.
 
+- A tenant lookup no longer asks the China sign-in host unless China is named, in `cloud`,
+  `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits 30 seconds.
+  A name that is a tenant in China and in another cloud now finds the other cloud's tenant
+  instead of raising `AmbiguousTenant`.
+
 ## [0.14.0] - 2026-11-27 - Disk cache reminder and delete_cache()
 
 ### Added

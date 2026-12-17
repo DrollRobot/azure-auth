@@ -136,8 +136,8 @@ def test_a_configuration_whose_issuer_names_no_tenant_is_refused() -> None:
 # ---------------------------------------------------------------------------- lookup
 
 
-def test_the_lookup_asks_every_sign_in_host_and_merges_the_same_tenant() -> None:
-    # The US government and China hosts both answer for a commercial tenant too.
+def test_the_lookup_asks_the_default_hosts_and_merges_the_same_tenant() -> None:
+    # The US government host answers for a commercial tenant too.
     recorder = by_host({COM: COMMERCIAL_OIDC, US: COMMERCIAL_OIDC, CN: COMMERCIAL_OIDC})
 
     tenant = Tenant.lookup("Contoso.com", transport=recorder.transport)
@@ -145,9 +145,19 @@ def test_the_lookup_asks_every_sign_in_host_and_merges_the_same_tenant() -> None
     assert (tenant.id, tenant.cloud, tenant.domain) == (COMMERCIAL_ID, COMMERCIAL, "contoso.com")
     # The hosts are asked at the same time, so the order the requests are seen in varies.
     assert sorted(recorder.urls()) == sorted(
-        f"https://{host}/Contoso.com/v2.0/.well-known/openid-configuration"
-        for host in (COM, US, CN)
+        f"https://{host}/Contoso.com/v2.0/.well-known/openid-configuration" for host in (COM, US)
     )
+
+
+@pytest.mark.regression
+def test_the_china_host_is_not_asked_unless_china_is_named() -> None:
+    # Many networks cannot reach the China host, and every lookup would wait for the timeout.
+    recorder = by_host({COM: COMMERCIAL_OIDC, US: COMMERCIAL_OIDC, CN: SILENT})
+
+    Tenant.lookup("contoso.com", transport=recorder.transport)
+    Tenant.lookup("contoso.com", COMMERCIAL, transport=recorder.transport)
+
+    assert CN not in {request.url.host for request in recorder.requests}
 
 
 def test_a_us_government_tenant_is_found() -> None:
@@ -155,16 +165,37 @@ def test_a_us_government_tenant_is_found() -> None:
     assert Tenant.lookup("army.example", transport=recorder.transport).cloud is US_GOV_DOD
 
 
-def test_a_china_domain_is_found_through_the_china_host() -> None:
-    recorder = by_host({COM: None, US: None, CN: CHINA_OIDC})
+def test_a_china_tenant_is_found_through_the_commercial_host() -> None:
+    # Measured 2026-10-26: the commercial host answers for a China tenant by GUID or name.
+    recorder = by_host({COM: CHINA_OIDC, US: None, CN: SILENT})
     assert Tenant.lookup("contoso.cn", transport=recorder.transport).cloud is CHINA
+
+
+def test_a_china_domain_is_found_through_the_china_host_when_china_is_named() -> None:
+    recorder = by_host({COM: None, US: None, CN: CHINA_OIDC})
+
+    named = Tenant.lookup("contoso.cn", CHINA, transport=recorder.transport)
+    chosen = Tenant.lookup("contoso.cn", clouds=[COMMERCIAL, CHINA], transport=recorder.transport)
+
+    assert named.cloud is CHINA
+    assert chosen.cloud is CHINA
+
+
+def test_without_china_a_domain_in_two_clouds_is_the_other_clouds_tenant() -> None:
+    recorder = by_host({COM: COMMERCIAL_OIDC, US: COMMERCIAL_OIDC, CN: CHINA_OIDC})
+
+    tenant = Tenant.lookup("both.example", transport=recorder.transport)
+
+    assert (tenant.id, tenant.cloud) == (COMMERCIAL_ID, COMMERCIAL)
 
 
 def test_a_domain_in_two_clouds_is_ambiguous() -> None:
     recorder = by_host({COM: COMMERCIAL_OIDC, US: COMMERCIAL_OIDC, CN: CHINA_OIDC})
 
     with pytest.raises(AmbiguousTenant) as caught:
-        Tenant.lookup("both.example", transport=recorder.transport)
+        Tenant.lookup(
+            "both.example", clouds=[COMMERCIAL, US_GOV, CHINA], transport=recorder.transport
+        )
 
     assert caught.value.name == "both.example"
     assert [tenant.cloud for tenant in caught.value.candidates] == [COMMERCIAL, CHINA]
@@ -192,7 +223,7 @@ def test_a_guid_that_is_a_tenant_in_two_clouds_is_ambiguous() -> None:
 
 def test_an_unknown_tenant_is_not_found_anywhere() -> None:
     recorder = by_host({COM: None, US: None, CN: None})
-    with pytest.raises(TenantNotFound, match="any known cloud") as caught:
+    with pytest.raises(TenantNotFound, match="the Commercial or USGov clouds") as caught:
         Tenant.lookup("nobody.example", transport=recorder.transport)
     assert caught.value.name == "nobody.example"
 
@@ -256,7 +287,9 @@ def test_the_hosts_are_asked_at_the_same_time() -> None:
 
     recorder = Recorder(handler)
 
-    tenant = Tenant.lookup("contoso.com", transport=recorder.transport)
+    tenant = Tenant.lookup(
+        "contoso.com", clouds=[COMMERCIAL, US_GOV, CHINA], transport=recorder.transport
+    )
 
     assert tenant.id == COMMERCIAL_ID
     assert sorted(request.url.host for request in recorder.requests) == sorted([COM, US, CN])
@@ -266,16 +299,16 @@ def test_the_hosts_are_asked_at_the_same_time() -> None:
 
 
 def test_a_host_that_does_not_answer_is_skipped(caplog: pytest.LogCaptureFixture) -> None:
-    recorder = by_host({COM: COMMERCIAL_OIDC, US: COMMERCIAL_OIDC, CN: SILENT})
+    recorder = by_host({COM: COMMERCIAL_OIDC, US: SILENT, CN: None})
 
     with caplog.at_level(logging.WARNING, logger="azure_auth.auth.tenant"):
         tenant = Tenant.lookup("contoso.com", transport=recorder.transport)
 
     assert (tenant.id, tenant.cloud) == (COMMERCIAL_ID, COMMERCIAL)
-    assert len(recorder.requests) == 3
+    assert len(recorder.requests) == 2
     [record] = [r for r in caplog.records if r.name == "azure_auth.auth.tenant"]
     assert record.levelno == logging.WARNING
-    assert "China sign-in host did not answer the lookup of contoso.com" in record.message
+    assert "USGov sign-in host did not answer the lookup of contoso.com" in record.message
     assert "ReadTimeout: timed out" in record.message
 
 
@@ -287,13 +320,13 @@ def test_a_connection_that_fails_is_a_host_that_does_not_answer(error: Exception
 
 def test_nothing_found_with_a_host_unasked_is_an_error_not_a_miss() -> None:
     # The tenant may well be behind the host that did not answer.
-    recorder = by_host({COM: None, US: None, CN: SILENT})
+    recorder = by_host({COM: None, US: SILENT, CN: None})
 
     with pytest.raises(NetworkError, match="could not be reached") as caught:
-        Tenant.lookup("contoso.cn", transport=recorder.transport)
+        Tenant.lookup("contoso.us", transport=recorder.transport)
 
     assert not isinstance(caught.value, TenantNotFound)
-    assert "China (login.chinacloudapi.cn): timed out" in str(caught.value)
+    assert "USGov (login.microsoftonline.us): timed out" in str(caught.value)
     assert caught.value.__cause__ is SILENT
 
 
@@ -301,7 +334,7 @@ def test_no_host_answering_is_an_error() -> None:
     recorder = by_host({COM: SILENT, US: SILENT, CN: SILENT})
     with pytest.raises(NetworkError, match="could not be reached") as caught:
         Tenant.lookup("contoso.com", transport=recorder.transport)
-    for host in ("login.microsoftonline.com", "login.microsoftonline.us", CN):
+    for host in (COM, US):
         assert host in str(caught.value)
 
 
@@ -322,7 +355,9 @@ def test_the_named_clouds_own_host_not_answering_is_an_error() -> None:
 def test_an_unexpected_answer_still_fails_the_lookup_whatever_the_other_hosts_say() -> None:
     recorder = by_host({COM: COMMERCIAL_OIDC, US: SILENT, CN: httpx2.Response(500, text="boom")})
     with pytest.raises(AuthError, match="answered 500: boom"):
-        Tenant.lookup("contoso.com", transport=recorder.transport)
+        Tenant.lookup(
+            "contoso.com", clouds=[COMMERCIAL, US_GOV, CHINA], transport=recorder.transport
+        )
 
 
 # ---------------------------------------------------------------------------- choosing the hosts

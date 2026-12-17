@@ -106,7 +106,7 @@ def _lookup_clouds(clouds: Iterable[Cloud | str] | None) -> tuple[Cloud, ...] | 
     """Resolve ``lookup_clouds`` now, so a wrong name fails the constructor, not a lookup.
 
     Args:
-        clouds: Clouds or cloud names, or ``None`` for every cloud.
+        clouds: Clouds or cloud names, or ``None`` for the lookup's default.
 
     Returns:
         The clouds, or ``None`` for the lookup's default.
@@ -331,7 +331,8 @@ class _Given:
         browser_timeout: Seconds a browser sign-in waits for the person.
         browser: The browser command, or ``None`` for the system default.
         before_browser_opens: Called right before each browser window opens, or ``None``.
-        lookup_clouds: The clouds whose sign-in hosts lookups ask, or ``None`` for all.
+        lookup_clouds: The clouds whose sign-in hosts lookups ask, or ``None`` for the
+            lookup's default.
     """
 
     tenant: str | Tenant | None
@@ -399,8 +400,9 @@ class AuthContext:
         """Configure the context, looking the tenant up when it is given as a string.
 
         The lookup (:meth:`Tenant.lookup`) is one unauthenticated request to each public
-        sign-in host, all three unless ``lookup_clouds`` says otherwise, made at the same
-        time. Nothing else touches the network until the first token is requested.
+        sign-in host, the commercial and US government ones unless ``lookup_clouds`` says
+        otherwise, made at the same time. Nothing else touches the network until the first
+        token is requested.
 
         Args:
             tenant: Tenant id (GUID) or verified domain name, to look up; or a
@@ -484,8 +486,9 @@ class AuthContext:
                 raises fails the sign-in, and no window opens.
             lookup_clouds: The clouds whose sign-in hosts the lookups ask, here and in
                 :meth:`get_tenant_context`, as :class:`~azure_auth.Cloud` constants or
-                names. All of them by default. Leave out a cloud no tenant of yours is in,
-                such as China from a network that cannot reach it.
+                names. Commercial and US government by default. Name China here to find a
+                China tenant whose name is also a tenant in another cloud. Leave out a cloud
+                no tenant of yours is in, so a host that does not answer costs no timeout.
 
         Raises:
             ValueError: If the arguments do not describe exactly one flow, ``browser`` or

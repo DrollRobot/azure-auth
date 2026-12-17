@@ -2,8 +2,9 @@
 
 You don't need to say which Microsoft cloud a tenant is in. When you create a context with a
 tenant GUID or domain name, it looks up the tenant's cloud, and every client using the context
-calls that cloud's service URLs. The lookup sends one request to each of the three sign-in
-hosts, in parallel, and needs no sign-in.
+calls that cloud's service URLs. The lookup sends one request each to the commercial and US
+government sign-in hosts, in parallel, and needs no sign-in. China tenants are found too (see
+[Choose the sign-in hosts the lookup asks](#choose-the-sign-in-hosts-the-lookup-asks)).
 
 The result is in `auth.tenant`:
 
@@ -82,18 +83,27 @@ A `Tenant` you build yourself is not checked. If its cloud is wrong, an app sign
 away (AADSTS700023). A user sign-in succeeds, but the first request fails: the wrong cloud's
 Graph answers `401 InvalidAuthenticationToken: InvalidCloudInstance`.
 
-## Leave a cloud out
+## Choose the sign-in hosts the lookup asks
 
-Each sign-in host only knows its own cloud's tenants, so the lookup asks all three and waits
-for the slowest answer. If none of your tenants are in a cloud, leave it out, by constant or by
-name. Then a network that blocks the China host doesn't slow the lookup down with a timeout:
+The lookup asks the commercial and US government sign-in hosts at the same time, and waits for
+the slowest answer. It asks the China host only when you name China. Many networks cannot reach
+the China host, and every lookup would then wait for the full timeout.
+
+The commercial host also finds China tenants, by GUID or domain name. Name China when a name
+belongs to a different tenant in China and in another cloud, such as `21vianet.com`. Without
+China, the lookup returns the other cloud's tenant.
 
 ```python
-tenant = Tenant.lookup("contoso.com", clouds=[COMMERCIAL, US_GOV])
+# Ask the China host too: a name in two clouds raises AmbiguousTenant.
+tenant = Tenant.lookup("21vianet.com", clouds=[COMMERCIAL, US_GOV, CHINA])
+
+# Ask only the commercial host.
 auth = AuthContext("contoso.com", username="admin@contoso.com", lookup_clouds=["Commercial"])
 ```
 
-A context's `lookup_clouds` also applies to its `get_tenant_context()` lookups.
+Passing the cloud as the second argument, as in `Tenant.lookup("21vianet.com", CHINA)`, also
+asks that cloud's host. A context's `lookup_clouds` also applies to its `get_tenant_context()`
+lookups.
 
 ## When the lookup fails
 
