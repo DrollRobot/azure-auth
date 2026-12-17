@@ -154,6 +154,10 @@ Further rules:
   read or changed, the context signs in as `username`. If the grant was changed but no token
   carries the new scope yet, the client raises `ConsentRequired`, as today, and no fallback
   happens: a later request through the partner account succeeds.
+- **The Exchange routing header.** Exchange and Security & Compliance requests carry an
+  `X-AnchorMailbox` header. For a client that uses the partner account it names the customer
+  tenant's system mailbox, as today. For a client that uses the account in the customer tenant
+  it names that account (`UPN:<username>`), as in a plain `AuthContext` for that tenant.
 - **Requests on the context itself.** `acquire_token()` and `login()` called on the customer
   context, not through a client, keep one choice for each client id. Otherwise each such call
   would try the partner sign-in again.
