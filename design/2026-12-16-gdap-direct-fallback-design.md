@@ -92,8 +92,11 @@ customer_auth = partner.get_tenant_context(tenant_id, username="admin@fabrikam.c
   sign-in's windows only.
 - `username=` on a partner context that is an app flow or a managed identity raises
   `ValueError`.
+- `retry_partner=` is also accepted with `username=`. It defaults to `True`. See "Default
+  behavior" for what `False` changes.
 - Calling it again with the same tenant and username returns the same object. With a
-  different username, it returns a different object.
+  different username, it returns a different object. With the same tenant and username but a
+  different `cloud`, `before_browser_opens` or `retry_partner`, it raises `ValueError`.
 
 ### Default behavior: a separate choice for each client id
 
@@ -101,13 +104,16 @@ At the first token request for a client id:
 
 1. The context tries the partner sign-in, without a window. If the partner has no sign-in for
    that client id (nothing in the cache for it), the partner signs in at the partner tenant,
-   which opens a window, and the context tries again. This happens at most once for each
-   client id on each partner context.
+   which opens a window, and the context tries again.
 2. If Entra refuses it with AADSTS 50078 or 70043, the customer's Conditional Access policy
    finds the partner sign-in too old. Renewing a sign-in keeps the time of the first one, so
    the partner signs in again with `reauthenticate=True` for that client id, which asks for
-   the password again. This happens at most once for each client id on each partner context.
-   The context then tries the partner sign-in again.
+   the password again. The context then tries the partner sign-in again.
+
+   If the partner's window in step 1 or 2 is closed, cancelled or times out, or the sign-in
+   at the partner tenant fails, the context goes to step 3 for that client id. The next client
+   id tries steps 1 and 2 again, with a new window if one is needed. The cause of a failed
+   sign-in is not known, so the next try may succeed.
 3. If Entra still refuses the partner sign-in, the context signs in as `username`. Entra
    refuses it when the error is `InteractionRequired`, `ConsentRequired`, or another
    `AuthError` made from Entra's answer (its `error` field holds the OAuth error, such as
@@ -116,6 +122,12 @@ At the first token request for a client id:
    an administrator can tick "Consent on behalf of your organization". GDAP then reaches that
    customer on later runs.
 4. The context keeps the account that worked for that client id, for the life of the context.
+   A second client with the same client id uses that account and does not try the partner
+   sign-in again.
+
+With `retry_partner=False`, after the first client id in a customer context uses the direct
+sign-in, for any reason, every later client id in that context goes straight to step 3. No
+partner window opens for them.
 
 Further rules:
 
@@ -187,8 +199,9 @@ So the context must know its cloud before any client is built, and it cannot cha
   next time the generator runs, and `tests/integration/test_sync_mirror.py` fails while they
   are there.
 - Two threads or tasks may request tokens for the same customer context at once. The choice
-  for each client id, and each partner sign-in in steps 1 and 2, must happen once. A second
-  request waits for the first one's result.
+  for each client id must happen once. Requests that need the same partner sign-in in step 1
+  or 2 at the same time share one window and get its result, success or failure. A later
+  request may open a new window.
 - Read `AGENTS.TESTING.md` before writing code. Tests come first.
 - Logs must never carry tokens (`tests/integration/test_no_secrets_in_logs.py`).
 - Pep8, type hints on every signature, docstrings on every function and class, and a line
