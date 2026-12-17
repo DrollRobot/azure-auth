@@ -20,7 +20,7 @@ A working sync implementation of the same sign-in steps exists in m365-gdap-runn
 
 - A customer context that tries the partner sign-in first and falls back to a sign-in as an
   account in the customer tenant (the direct sign-in).
-- By default, each client id makes this choice at its first token request, the same as
+- By default, each client makes this choice at its first token request, the same as
   sign-in works today.
 - A caller that needs one account for every client in a tenant can sign in all its clients at
   once, before any work. The context then uses one account for every client.
@@ -40,7 +40,7 @@ A working sync implementation of the same sign-in steps exists in m365-gdap-runn
 ## Anti-goals
 
 - A context that changes accounts after a client has used a token from one of them. Once a
-  client id has a token from one account, it keeps that account for the life of the context.
+  client has a token from one account, it keeps that account for its life.
 - A window from a customer context created without `username=`. Those contexts keep today's
   behavior.
 - Falling back on an error that says nothing about whether GDAP reaches the tenant. These are
@@ -62,7 +62,7 @@ A working sync implementation of the same sign-in steps exists in m365-gdap-runn
    Rejected: it adds a required sign-in step before any client exists, and the caller has to
    repeat the client ids and scopes that the clients already hold. Today a context makes no
    network call except the tenant lookup.
-2. **Choose at each token request, with a separate choice for each client id.** This fits the
+2. **Choose at each token request, with a separate choice for each client.** This fits the
    current model, where sign-in happens at the first request or at `client.login()`. The cost:
    Graph can use the partner account while Exchange uses the customer's account, in the same
    tenant. The two accounts have different roles, and both appear in the customer's audit log.
@@ -98,9 +98,13 @@ customer_auth = partner.get_tenant_context(tenant_id, username="admin@fabrikam.c
   different username, it returns a different object. With the same tenant and username but a
   different `cloud`, `before_browser_opens` or `retry_partner`, it raises `ValueError`.
 
-### Default behavior: a separate choice for each client id
+### Default behavior: a separate choice for each client
 
-At the first token request for a client id:
+The choice is made for each client, not for each client id. Two clients with the same client
+id, such as two Graph clients, each make their own choice. A caller that wants a second client
+to keep the first one's choice reuses the first client.
+
+At a client's first token request:
 
 1. The context tries the partner sign-in, without a window. If the partner has no sign-in for
    that client id (nothing in the cache for it), the partner signs in at the partner tenant,
@@ -111,9 +115,9 @@ At the first token request for a client id:
    the password again. The context then tries the partner sign-in again.
 
    If the partner's window in step 1 or 2 is closed, cancelled or times out, or the sign-in
-   at the partner tenant fails, the context goes to step 3 for that client id. The next client
-   id tries steps 1 and 2 again, with a new window if one is needed. The cause of a failed
-   sign-in is not known, so the next try may succeed.
+   at the partner tenant fails, the context goes to step 3 for that client. The next client
+   tries steps 1 and 2 again, with a new window if one is needed, also when it has the same
+   client id. The cause of a failed sign-in is not known, so the next try may succeed.
 3. If Entra still refuses the partner sign-in, the context signs in as `username`. Entra
    refuses it when the error is `InteractionRequired`, `ConsentRequired`, or another
    `AuthError` made from Entra's answer (its `error` field holds the OAuth error, such as
@@ -121,12 +125,10 @@ At the first token request for a client id:
    partner failure was `ConsentRequired`, the direct sign-in opens Entra's consent screen, so
    an administrator can tick "Consent on behalf of your organization". GDAP then reaches that
    customer on later runs.
-4. The context keeps the account that worked for that client id, for the life of the context.
-   A second client with the same client id uses that account and does not try the partner
-   sign-in again.
+4. The client keeps the account that worked, for its life.
 
-With `retry_partner=False`, after the first client id in a customer context uses the direct
-sign-in, for any reason, every later client id in that context goes straight to step 3. No
+With `retry_partner=False`, after the first client in a customer context uses the direct
+sign-in, for any reason, every later client in that context goes straight to step 3. No
 partner window opens for them.
 
 Further rules:
@@ -136,17 +138,20 @@ Further rules:
   it raises `ConsentRequired` itself. That `ConsentRequired` counts as a partner failure, so
   the fallback must also catch it. The fallback therefore cannot live only in
   `AuthContext._acquire()`.
+- **Requests on the context itself.** `acquire_token()` and `login()` called on the customer
+  context, not through a client, keep one choice for each client id. Otherwise each such call
+  would try the partner sign-in again.
 - **Silent checks choose nothing.** `granted_scopes()` and other silent requests do not fix the
-  account for a client id. Only a token for the client's own scopes fixes it.
-- **Step 2 on later requests.** Step 2 also applies to a client id that already uses the
+  account for a client. Only a token for the client's own scopes fixes it.
+- **Step 2 on later requests.** Step 2 also applies to a client that already uses the
   partner account, for example when a refresh fails with AADSTS 50078 after an hour. It does
   not switch accounts. If the partner is still refused after it signs in again, the error is
   raised.
 - **`client.login()` options on a context created with `username=`.** `consent=True`,
   `reauthenticate=True` and `pick_account=True` go to the customer's own account, and fix that
-  client id to it. The partner account cannot open a window in a customer tenant. If that
-  client id already uses the partner account, they raise `ValueError`, because the account
-  would change.
+  client to it. The partner account cannot open a window in a customer tenant. If that client
+  already uses the partner account, they raise `ValueError`, because the account would
+  change.
 
 ### One account for every client
 
@@ -156,17 +161,18 @@ await login_all(graph, exchange)  # name and place are placeholders, see "Left t
 
 - Every client gets a new token from Entra through the partner sign-in, as
   `client.login(fresh=True)` does. Steps 1 and 2 above apply to each one.
-- If every client succeeds, the context uses the partner account for every client id.
+- If every client succeeds, the context uses the partner account for every client.
 - If Entra refuses any client, every client signs in as `username`. Any other error is
   raised. A client whose partner failure was `ConsentRequired` gets the consent screen.
-- After the call, the context uses that one account for every client id, including clients
-  not passed to the call. A later refusal raises the error and does not switch accounts.
-- It must be called before any client of that context sends a request. If any client id
-  already has an account chosen, it raises `ValueError`, because the call could otherwise
-  switch an account that a client has already used.
+- After the call, the context uses that one account for every client, including clients not
+  passed to the call and requests on the context itself. A later refusal raises the error and
+  does not switch accounts.
+- It must be called before any client of that context sends a request. If the context has
+  already chosen an account for any client or request, it raises `ValueError`, because the
+  call could otherwise switch an account that a client has already used.
 - Every client passed in must use that context. Otherwise it raises `ValueError`.
 - If a sign-in fails partway, for example the direct sign-in for Exchange after Graph's
-  succeeded, the call raises that error and leaves no account chosen for any client id. The
+  succeeded, the call raises that error and leaves no account chosen for any client. The
   caller can call it again. Tokens already received stay in the cache.
 
 ### When both sign-ins fail
@@ -183,7 +189,7 @@ So the context must know its cloud before any client is built, and it cannot cha
 
 - By default the customer context uses the partner's cloud, as today. No lookup is made.
 - With `username=`, the caller can also pass the customer's cloud. If it differs from the
-  partner's, the context never tries the partner sign-in, and every client id uses the direct
+  partner's, the context never tries the partner sign-in, and every client uses the direct
   sign-in in that cloud.
 - If the cloud is not passed and the customer is in another cloud, both sign-ins fail and the
   error is raised. Looking the tenant up when the context is created would cost a request to
@@ -199,7 +205,7 @@ So the context must know its cloud before any client is built, and it cannot cha
   next time the generator runs, and `tests/integration/test_sync_mirror.py` fails while they
   are there.
 - Two threads or tasks may request tokens for the same customer context at once. The choice
-  for each client id must happen once. Requests that need the same partner sign-in in step 1
+  for each client must happen once. Requests that need the same partner sign-in in step 1
   or 2 at the same time share one window and get its result, success or failure. A later
   request may open a new window.
 - Read `AGENTS.TESTING.md` before writing code. Tests come first.
@@ -221,6 +227,8 @@ So the context must know its cloud before any client is built, and it cannot cha
   with an async method on `AsyncAuthContext`. Another option: an async function in
   `azure_auth.clients` that the generator copies to `_sync`.
 - The parameter that names the customer's cloud.
+- How a client tells the context which client a token request comes from. Today a client
+  sends only its scopes and client id (`AuthContext._acquire()`).
 - The scopes the partner signs in with in steps 1 and 2. They must be scopes the partner
   tenant has consented to, or the partner sign-in shows a consent screen. For Graph,
   `DelegatedAdminRelationship.Read.All` is one choice; for the other clients, the resource's
