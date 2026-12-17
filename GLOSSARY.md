@@ -1,24 +1,31 @@
 # azure-auth
 
-Clients and helpers that sign in to Azure, Graph, Exchange and other Microsoft cloud systems,
-for one's own tenant or for a customer's tenant.
+AGENTS: Any time there is confusion over what a term means, add it here.
 
 ## Language
 
 ### Signing in to a customer tenant
 
 **Customer context**:
-A context for one customer tenant, made from a partner's context and naming the customer's own
-user to fall back to.
+A context for one customer tenant, made from a partner's context. It uses the partner account,
+and can also name a customer account to fall back to.
 _Avoid_: tenant context, child context
 
+**Partner account**:
+The partner's user account, in the partner tenant. It reaches customer tenants through GDAP.
+_Avoid_: partner user, home account
+
+**Customer account**:
+A user account in the customer tenant.
+_Avoid_: direct account, direct user
+
 **Partner sign-in**:
-A sign-in to a customer tenant as the partner's user, through GDAP.
+A sign-in to a customer tenant with the partner account, through GDAP.
 _Avoid_: GDAP sign-in, home sign-in
 
-**Direct sign-in**:
-A sign-in to a customer tenant as a user of that customer tenant.
-_Avoid_: customer sign-in, fallback sign-in
+**customer sign-in**:
+A sign-in to a customer tenant with a customer account.
+_Avoid_: fallback sign-in, direct sign in
 
 **Client id**:
 The id of the app registration that a client gets its tokens through. Graph, ARM and Exchange
