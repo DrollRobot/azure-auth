@@ -108,6 +108,7 @@ def live_cache_file() -> Path:
     Returns:
         The cache file's path; the first sign-in creates it.
     """
+    # tests/verify_remote_disposable.py signs in from this file too, as LIVE_CACHE_NAME.
     return default_cache_path().with_name("live_tests_token_cache.bin")
 
 

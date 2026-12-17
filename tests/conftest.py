@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from azure_auth.auth import cache as cache_module
 from tests.fakes import FakeMsal
 
 # ---------------------------------------------------------------------------
@@ -121,6 +122,10 @@ def _remote_disposable_confirmed() -> bool:
     script = Path(__file__).resolve().parent / "verify_remote_disposable.py"
     if not script.exists():
         return False
+    # The script signs in from the live tests' disk cache, which this process writes only
+    # when flushed: write the tokens the run has so far, so it finds them.
+    for cache in list(cache_module._disk_caches.values()):
+        cache.flush()
     result = subprocess.run(  # noqa: S603 (fixed argv list, no shell)
         [sys.executable, str(script)],
         capture_output=True,

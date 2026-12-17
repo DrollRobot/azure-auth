@@ -28,9 +28,10 @@ top-level domain (RFC 2606), so it can never resolve and can never receive mail.
 Put the marker there with ``scripts/mark_remote_disposable.py``, which a human runs. **Agents
 must never run that script or mark a tenant disposable.**
 
-Authentication is app-only, with a certificate from the Windows certificate store, configured
-through the environment variables below. That is deliberate: a gate must not depend on the
-kind of access the tests it guards might revoke.
+It signs in the way the live tests do: as the test user (``AZURE_AUTH_TEST_TENANT_ID`` and
+``AZURE_AUTH_TEST_USERNAME``), from the live tests' encrypted disk cache, with a browser
+sign-in when the cache holds no token. Reading the organization needs only ``User.Read``,
+which is in the tests' consent baseline, so it works on every system the tests run on.
 
 Exit codes:
 
@@ -55,10 +56,14 @@ sys.path[:] = [entry for entry in sys.path if not entry or Path(entry).resolve()
 sys.path.insert(0, str(_HERE.parent / "src"))
 
 from azure_auth import AuthContext, GraphClient  # noqa: E402  (sys.path fixed up above)
+from azure_auth.auth.cache import default_cache_path  # noqa: E402
 
 # Bump on every change:
 # patch = bugfix, minor = new behaviour, major = a change to the marker other repos read.
-__version__ = "1.0.0"
+__version__ = "1.1.0"
+
+# The live tests' disk cache: tests/live/conftest.py's live_cache_file names the same file.
+LIVE_CACHE_NAME = "live_tests_token_cache.bin"
 
 # Any tenant carrying this address in marketingNotificationEmails is declared throwaway, by
 # whichever project put it there. Nothing in it names a project, on purpose: see the module
@@ -74,17 +79,21 @@ async def check() -> bool:
         ``True`` only if the tenant is positively marked disposable.
     """
     tenant = os.environ.get("AZURE_AUTH_TEST_TENANT_ID", "")
-    client_id = os.environ.get("AZURE_AUTH_TEST_APP_CLIENT_ID", "")
-    thumbprint = os.environ.get("AZURE_AUTH_TEST_CERT_THUMBPRINT", "")
-    if not (tenant and client_id and thumbprint):
+    username = os.environ.get("AZURE_AUTH_TEST_USERNAME", "")
+    if not (tenant and username):
         print(
-            "verify_remote_disposable: AZURE_AUTH_TEST_TENANT_ID, _APP_CLIENT_ID and "
-            "_CERT_THUMBPRINT must all be set (run pytest via 'uv run --env-file .env').",
+            "verify_remote_disposable: AZURE_AUTH_TEST_TENANT_ID and _USERNAME must both be set"
+            " (run pytest via 'uv run --env-file .env').",
             file=sys.stderr,
         )
         return False
 
-    auth = AuthContext(tenant, client_id=client_id, certificate_thumbprint=thumbprint)
+    auth = AuthContext(
+        tenant,
+        username=username,
+        cache="disk",
+        cache_path=default_cache_path().with_name(LIVE_CACHE_NAME),
+    )
     async with GraphClient(auth) as graph:
         organizations = await graph.get_all(
             "/organization", params={"$select": "id,displayName,marketingNotificationEmails"}

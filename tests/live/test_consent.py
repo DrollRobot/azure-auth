@@ -52,7 +52,7 @@ NONADMIN_SCOPE = "RoleManagement.ReadWrite.Directory"
 
 
 @pytest.fixture
-async def consent_revoked(cache_path: Path) -> str:
+async def consent_revoked(cache_path: Path, _remote_disposable_confirmed: bool) -> str:
     """Revoke the application's consent for the test.
 
     The consent test can only mean anything on a tenant where the application has *not* been
@@ -65,13 +65,22 @@ async def consent_revoked(cache_path: Path) -> str:
     non-administrator through. The administrator's own grant is spared; revoking it would
     exercise nothing.
 
-    Putting the grants back is not this fixture's job: the test is ``destructive_remote``, so
+    Deleting grants changes the tenant, so, like taking scopes out of the baseline, it is done
+    only to a tenant marked disposable (``tests/verify_remote_disposable.py``); on any other
+    the test fails before anything is deleted.
+
+    Putting the grants back is not this fixture's job: the test is ``interactive``, so
     ``restore_baseline`` runs after it, pass or fail, and finds the grant gone. The
     administrator signs in again and accepts the consent screen.
 
     Returns:
         The signed-in administrator's object id, for the test to report on.
     """
+    if not _remote_disposable_confirmed:
+        pytest.fail(
+            "the consent test deletes the tenant's consent grants, and the tenant is not marked"
+            " disposable (tests/verify_remote_disposable.py), so nothing was deleted"
+        )
     admin = AuthContext(
         TENANT, username=USERNAME, cache="disk", cache_path=cache_path, browser=SIGN_IN_BROWSER
     )
@@ -114,7 +123,6 @@ async def consent_revoked(cache_path: Path) -> str:
 @needs_user
 @needs_nonadmin
 @pytest.mark.interactive
-@pytest.mark.destructive_remote
 @pytest.mark.slow
 async def test_a_user_who_may_not_consent_is_refused_with_a_useful_error(
     consent_revoked: str,
@@ -133,9 +141,8 @@ async def test_a_user_who_may_not_consent_is_refused_with_a_useful_error(
     the error. What the package owes the caller here is an error that says what happened, so
     that is what this asserts.
 
-    Marked ``destructive_remote``: the fixture deletes consent grants in the tenant, so it
-    needs ``--run-destructive-remote`` and a tenant marked disposable (see
-    ``tests/verify_remote_disposable.py``).
+    The fixture deletes consent grants in the tenant, so the tenant must be marked disposable
+    (see ``tests/verify_remote_disposable.py``), as for taking scopes out of the baseline.
 
     Two prompts need the person. The non-administrator's sign-in: on its "Need admin approval"
     page, click "Return to the application without granting consent" -- closing the window
