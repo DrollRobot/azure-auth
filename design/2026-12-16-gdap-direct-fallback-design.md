@@ -156,8 +156,10 @@ Further rules:
 - **Requests on the context itself.** `acquire_token()` and `login()` called on the customer
   context, not through a client, keep one choice for each client id. Otherwise each such call
   would try the partner sign-in again.
-- **Silent checks choose nothing.** `granted_scopes()` and other silent requests do not fix the
-  account for a client. Only a token for the client's own scopes fixes it.
+- **Silent checks choose nothing and sign nobody in.** `granted_scopes()` and other silent
+  requests do not fix the account for a client. Only a token for the client's own scopes fixes
+  it. Steps 1 and 2 do not apply to them, also when the client already uses the partner
+  account. They raise `InteractionRequired` instead of opening a window, as they do today.
 - **Step 2 on later requests.** Step 2 also applies to a client that already uses the
   partner account, for example when a refresh fails with AADSTS 50078 after an hour, or when
   the partner's password changes during the run. It does
