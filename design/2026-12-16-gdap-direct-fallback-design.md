@@ -147,7 +147,8 @@ Further rules:
   the fallback must also catch it. The fallback therefore cannot live only in
   `AuthContext._acquire()`.
 - **Graph's `grant_when_possible=True`.** When the scope check finds a missing scope, the client
-  first tries to add it to the application's grant, through the partner account. The requests
+  first tries to add it to the application's grant, through the partner account. If the partner
+  has no usable sign-in yet, steps 1 and 2 sign the partner in first. The requests
   that read and change the grant do not fix the account for the client. If the application
   lacks `DelegatedPermissionGrant.ReadWrite.All` in the customer tenant, or the grant cannot be
   read or changed, the context signs in as `username`. If the grant was changed but no token
@@ -191,6 +192,8 @@ await login_all(graph, exchange)  # name and place are placeholders, see "Left t
 
 - Every client gets a new token from Entra through the partner sign-in, as
   `client.login(fresh=True)` does. Steps 1 and 2 above apply to each one.
+- A Graph client with `grant_when_possible=True` first tries to add its missing scopes through
+  the partner account, as at a first request.
 - If every client succeeds, the context uses the partner account for every client.
 - If Entra refuses any client, every client signs in as `username`. Any other error is
   raised. A client whose partner failure was `ConsentRequired` gets the consent screen.
@@ -201,6 +204,8 @@ await login_all(graph, exchange)  # name and place are placeholders, see "Left t
   already chosen an account for any client or request, it raises `ValueError`, because the
   call could otherwise switch an account that a client has already used.
 - Every client passed in must use that context. Otherwise it raises `ValueError`.
+- The sync call takes sync clients and the async call takes async clients. Otherwise it raises
+  `TypeError`.
 - If a sign-in fails partway, for example the direct sign-in for Exchange after Graph's
   succeeded, the call raises that error and leaves no account chosen for any client. The
   caller can call it again. Tokens already received stay in the cache.
