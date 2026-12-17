@@ -5,83 +5,50 @@
   every step taken, only decisions and further action required.
 
 ## Commit
-- Review before writing commit messages: [AGENTS.COMMITTING.md](AGENTS.COMMITTING.md).
+- Read before committing: [CONTRIBUTING.md, Commits](CONTRIBUTING.md#commits).
 - Commit all untracked files.
 
 ## Refresh and audit dependencies
 
-1. **Audit dependency floors for known-vulnerable versions:**
-   ```
-   uv audit --resolution lowest-direct
-   ```
-   For any advisory reported, raise that dependency's floor in
-   `[project.dependencies]` (or its dependency group) to the fixed version.
-   If `uv lock` then fails, see step 4.
+Use only the commands below for this section. Do not run other audit tools.
 
-2. **Refresh the lockfile** within existing pyproject.toml bounds. The
-   pre-commit hooks run from the venv, so this updates them too:
+1. **Refresh, audit and fix:**
    ```
-   uv lock --upgrade
+   audit-dependencies --fix
    ```
+   Follow the "Next steps" at the end of its report, with these limits:
+   - Bring every item marked "Needs a decision", every line under "Held back
+     by upper bounds", and any `ERROR:` to the user, with the report's text
+     for it. Do not resolve them yourself.
+   - Do not change the floors the command sets, raise upper bounds, or add
+     `[tool.uv] override-dependencies` without the user's approval.
 
-3. **Surface upgrades still blocked by version bounds:**
+2. **Cross-check with uv audit:**
    ```
-   uv tree --outdated --depth 1 --all-groups   # direct deps only
+   uv audit --locked
    ```
-   Any package still annotated with a newer `(latest: ...)` version is held back
-   by an upper bound in pyproject.toml (usually a new major release). Report
-   these to the user for a decision. Do not raise version bounds without
-   consulting the user.
+   This is a second check of the locked versions, as insurance. It should find
+   nothing that `audit-dependencies` did not already report. The warning that
+   `uv audit` is experimental is expected. Report to the user anything it finds
+   that `audit-dependencies` did not, including deprecated or quarantined
+   packages. Do not fix these yourself.
 
-4. **Audit for known vulnerabilities:**
-   ```
-   uv audit
-   ```
-   If a vulnerability is reported, fix it at the resolver-input layer:
-   - Direct dependency: raise its version floor in `[project.dependencies]`
-      (or its dependency group) to the patched version.
-   - Transitive dependency: add a floor to `[tool.uv] constraint-dependencies`,
-      with the advisory ID in a comment:
-      ```toml
-      [tool.uv]
-      constraint-dependencies = [
-         "somepkg>=1.2.3",  # GHSA-xxxx/CVE-2026-xxxx; prune when upstream requires it
-      ]
-      ```
-   - Then re-lock and re-run until clean:
-      ```
-      uv lock
-      uv audit
-      ```
-   If the new floor makes `uv lock` fail, the error names one of two causes:
-   - Another dependency still pins the vulnerable range. Upgrade that
-      dependency if possible; otherwise stop and consult the user before
-      considering `[tool.uv] override-dependencies`, which forces past the
-      conflicting pin at the cost of ignoring it.
-   - The fixed version needs a newer Python than `requires-python` allows.
-      Never keep the vulnerable version to keep Python support. Stop and
-      consult the user, then raise `requires-python` only as far as the fix
-      needs, with the advisory ID in a comment.
-
-5. **Install the final lockfile and test:**
+3. **Install the final lockfile and test:**
    ```
    uv sync --all-groups --all-extras     # install the refreshed lockfile
    ```
    Re-run the test suite as described in [AGENTS.TESTING.md](AGENTS.TESTING.md)
    before continuing.
 
-## Update docs
-```
-uv run mkdocs build --strict          # build docs, fail on warnings
-```
-- Review all .md files in the root of the docs folder for accuracy or any new
-   features that should be added.
-- Don't review or modify files in docs/reference. (built by mkdocs)
+## Review/Update Documentation
 
-## Review/Update README.md
-
-- If there have been any user-facing changes to the package, review the README.md
-   and consult the user if anything should be added/removed/updated.
+- Review the README.md and if it exists, documentation in docs/. Consult the user
+   if anything should be added/removed/updated.
+- Don't review or modify files in docs/reference. (filled in by mkdocstrings)
+- Build the docs and fix any warnings:
+   ```
+   uv run zensical build --strict        # build docs, fail on warnings
+   ```
 
 ## Update CHANGELOG.md
 
@@ -96,34 +63,44 @@ date. Use this format in place of Keep a Changelog's `## [1.2.3] - 2026-01-31`:
 ```
 - `<title>` is a few words naming the release's main changes.
 
-**How to update the changelog before tagging a new release**
+`CHANGELOG.md` is for the people who use the package. The test for an entry: include a change
+only if a user would notice or care about it. That means a new feature, a change in behavior
+(with any step the user must take), a fix for a bug in a released version, or a security fix.
+Leave out refactors, tests, CI, formatting, internal docs, and dependency updates that fix no
+security issue.
 
-1. **Find the previous tag** and collect every commit since then:
+**How to finish the changelog before tagging a new release**
+
+1. **Review `[Unreleased]`** against the test above. Cut entries that fail it, merge entries
+   that cover the same change, and shorten entries that hold low-level detail.
+
+2. **Check for missed changes.** List the commits since the last release:
    ```powershell
    $prevTag = git describe --tags --abbrev=0   # most recent tag
-   git log "$prevTag..HEAD" --oneline
+   git log "$prevTag..HEAD" --oneline          # no tag yet: git log --oneline
    ```
+   Add only changes that pass the test and are not already covered. If the audit steps above
+   fixed a vulnerability, add a Security entry.
 
-2. **Break each commit message into individual details**, then evaluate each detail
-   against the three changelog categories:
-   - **Features** -- new or changed functionality a user can invoke (maps to Added,
-     Changed, Deprecated, Removed).
-   - **User-facing bugs** -- something that was broken and is now fixed (maps to Fixed).
-   - **Security** -- vulnerabilities or security-relevant changes (maps to Security).
+3. **Pick the version.** Propose one based on the entries, following Semantic Versioning, and
+   confirm it with the user.
 
-   If a detail does not clearly fit one of those three categories, discard it.
-   Implementation details, refactors, test changes, linting fixes, and documentation
-   updates are not included, unless they're the only notes for that release.
-
-   Collect all surviving details, grouped by category, then use them to build the
-   changelog section.
-
-3. **Prepend** the new release section to `CHANGELOG.md` immediately after the
-   `# Changelog` heading. Use today's date and the version about to be tagged.
-   Do not rewrite or delete any previous releases.
+4. **Turn `[Unreleased]` into the release section:**
+   - Rename its heading to `## [<version>] - <today> - <title>`.
+   - If no entries remain, the section holds one line: "No user-facing changes."
+   - Add a new, empty `## [Unreleased]` heading above it.
+   - Update the link references at the bottom of the file: point `[Unreleased]` at
+     `compare/v<version>...HEAD`, and add a `[<version>]` link comparing the previous tag to
+     `v<version>` (first release: link the `v<version>` tag).
+   - Do not edit any earlier release's section.
 
 ## Commit any remaining files.
 
 ## Prompt user to finish the process.
-- The user will run `push-new-tag-to-main` to update package version, merge to main,
-   create tag, and push.
+- Prompt the user to run the command below with the confirmed version. It asks before each
+   step. It merges into `main`, sets the version, commits, creates the tag, and pushes. It
+   also runs the project's optional release steps in `scripts/release/`. The user runs it;
+   the agent's job is complete.
+   ```
+   uv run scripts/new_release.py --version X.Y.Z
+   ```
