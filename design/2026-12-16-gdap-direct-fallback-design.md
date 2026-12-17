@@ -167,6 +167,14 @@ Further rules:
   requests do not fix the account for a client. Only a token for the client's own scopes fixes
   it. Steps 1 and 2 do not apply to them, also when the client already uses the partner
   account. They raise `InteractionRequired` instead of opening a window, as they do today.
+- **A newer partner sign-in.** Before step 2 asks for the partner password, the context checks
+  whether the partner has signed in at the partner tenant, for that client id, since the
+  sign-in that the refused token came from. Another customer context may have caused that
+  newer sign-in. If there is one, the context tries the partner sign-in again with it, without
+  a window. It asks for the password only when the refused token came from the newest partner
+  sign-in. There is no limit on how often the partner signs in again: customer tenants can
+  set different limits on the age of a sign-in, and a new partner sign-in is preferred over the
+  customer sign-in.
 - **Step 2 on later requests.** Step 2 also applies to a client that already uses the
   partner account, for example when a refresh fails with AADSTS 50078 after an hour, or when
   the partner's password changes during the run. It does
