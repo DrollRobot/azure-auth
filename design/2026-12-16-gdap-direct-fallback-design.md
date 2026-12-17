@@ -114,6 +114,14 @@ At a client's first token request:
    the partner signs in again with `reauthenticate=True` for that client id, which asks for
    the password again. The context then tries the partner sign-in again.
 
+   The context does the same when the partner's saved sign-in no longer works, for example
+   because it expired (AADSTS 700082) or the password changed (AADSTS 50173). To find that out,
+   when Entra refuses the partner sign-in with any other `InteractionRequired`, the context
+   silently asks Entra for a new token in the partner tenant for the same client id. If Entra
+   refuses that too, the saved sign-in no longer works, and the partner signs in again. If
+   Entra issues the token, the refusal comes from the customer tenant, and the context goes to
+   step 3.
+
    If the partner's window in step 1 or 2 is closed, cancelled or times out, or the sign-in
    at the partner tenant fails, the context goes to step 3 for that client. The next client
    tries steps 1 and 2 again, with a new window if one is needed, also when it has the same
@@ -144,7 +152,8 @@ Further rules:
 - **Silent checks choose nothing.** `granted_scopes()` and other silent requests do not fix the
   account for a client. Only a token for the client's own scopes fixes it.
 - **Step 2 on later requests.** Step 2 also applies to a client that already uses the
-  partner account, for example when a refresh fails with AADSTS 50078 after an hour. It does
+  partner account, for example when a refresh fails with AADSTS 50078 after an hour, or when
+  the partner's password changes during the run. It does
   not switch accounts. If the partner is still refused after it signs in again, the error is
   raised.
 - **`client.login()` options on a context created with `username=`.** `consent=True`,
