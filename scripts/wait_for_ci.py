@@ -4,7 +4,8 @@ Run it after a push. It finds the workflow runs for the commit, follows every jo
 exits when all of them have finished, or when its time limit runs out.
 
 Which commit: HEAD, unless --sha names another (anything ``git rev-parse`` understands).
-Which repository: the origin remote, unless --repo OWNER/NAME names another.
+Which repository: the origin remote, unless --repo OWNER/NAME names another. An SSH remote
+may use a host alias from ~/.ssh/config; ``ssh -G`` tells whether the alias is github.com.
 
 How it reads GitHub:
     1. Through the gh CLI, when gh is installed and logged in. Checks every 10 seconds.
@@ -79,6 +80,13 @@ _HTTP_STATUS = re.compile(r"\(HTTP (\d{3})\)")
 _REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 _REMOTE = re.compile(
     r"(?:https://(?:[^@/]+@)?github\.com/|ssh://git@github\.com/|git@github\.com:)"
+    r"(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
+)
+# An SSH remote on any host, as a URL or scp-like (HOST:OWNER/NAME). The host may be an alias
+# from ~/.ssh/config. It cannot start with "-", so ssh never reads it as an option.
+_SSH_REMOTE = re.compile(
+    r"(?:ssh://(?:[^@/]+@)?(?P<url_host>[A-Za-z0-9][A-Za-z0-9._-]*)(?::\d+)?/"
+    r"|(?:[^@/:]+@)?(?P<scp_host>[A-Za-z0-9][A-Za-z0-9._-]*):)"
     r"(?P<repo>[A-Za-z0-9-]+/[A-Za-z0-9._-]+?)(?:\.git)?/?"
 )
 _SHA = re.compile(r"[0-9a-f]{40}")
@@ -478,10 +486,49 @@ def _git(*args: str) -> str:
     return result.stdout.strip()
 
 
+def _ssh_hostname(host: str) -> str | None:
+    """Return the host name ssh connects to for ``host``, after ~/.ssh/config applies.
+
+    ``ssh -G`` prints the settings ssh would use for the host, without connecting.
+
+    Args:
+        host: A host name or a ``Host`` alias.
+
+    Returns:
+        The ``hostname`` setting, lowercased, or ``None`` if ssh is missing or fails.
+    """
+    ssh = shutil.which("ssh")
+    if ssh is None:
+        return None
+    try:
+        result = subprocess.run(  # noqa: S603 (ssh path from shutil.which, host checked by regex)
+            [ssh, "-G", host],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=10,
+        )
+    # Two clauses, not one tuple: for a project pinned to a new Python, ruff drops the
+    # parentheses around the tuple, which older Pythons cannot parse.
+    except OSError:
+        return None
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "hostname":
+            return value.strip().lower()
+    return None
+
+
 def resolve_repo(repo: str | None) -> str:
     """Return the repository to check, as OWNER/NAME.
 
-    The origin URL is never printed: it can hold a token.
+    The origin URL is never printed: it can hold a token. An SSH remote whose host is not
+    github.com counts when ssh resolves the host, an alias, to github.com.
 
     Args:
         repo: OWNER/NAME from the command line, or ``None`` for the origin remote.
@@ -496,10 +543,16 @@ def resolve_repo(repo: str | None) -> str:
         if not _REPO.fullmatch(repo):
             raise CannotCheck(f"--repo must look like OWNER/NAME, not {repo!r}")
         return repo
-    found = _REMOTE.fullmatch(_git("remote", "get-url", "origin"))
-    if found is None:
-        raise CannotCheck("the origin remote is not a github.com repository; pass --repo")
-    return found.group("repo")
+    url = _git("remote", "get-url", "origin")
+    found = _REMOTE.fullmatch(url)
+    if found is not None:
+        return found.group("repo")
+    alias = _SSH_REMOTE.fullmatch(url)
+    if alias is not None:
+        host = alias.group("url_host") or alias.group("scp_host")
+        if _ssh_hostname(host) == "github.com":
+            return alias.group("repo")
+    raise CannotCheck("the origin remote is not a github.com repository; pass --repo")
 
 
 def resolve_sha(ref: str) -> str:

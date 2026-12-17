@@ -3,16 +3,10 @@
 Only tracked files and untracked files not excluded by .gitignore are scanned, so ignored
 files (.env files, virtual environments, caches) never match.
 
-If adding sensitive strings that you don't want committed:
-- Add .local/ to .gitignore
-- Move script to .local/tests
-- Create .local/tests/__init__.py
-- Update pyproject.toml to include .local/tests in testpaths:
-[tool.pytest.ini_options]
-testpaths = ["tests",".local/tests"]
-- Update pyproject.toml to give .local/tests the same lint exemptions as tests:
-[tool.ruff.lint.per-file-ignores]
-".local/tests/**" = <same list as "tests/**">
+To check for sensitive strings that must not be committed themselves, copy this file to
+.local/tests/ under the same name, without an __init__.py, and add the patterns to the
+copy. .gitignore keeps .local files out of git, and pytest runs .local/tests along with
+tests/ (testpaths in pyproject.toml).
 
 Add regex patterns to UNWANTED_PATTERNS to enable scanning.
 Lines matching any EXCEPTION_PATTERNS entry are suppressed (counted but not reported).

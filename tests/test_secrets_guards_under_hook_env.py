@@ -36,7 +36,7 @@ import pytest
 # the suppression gate at setup time, and the comparison against the template
 # expects that, so a missing file is skipped rather than failed.
 GUARD_SUITES = (
-    "tests/test_secrets_baseline_audited.py",
+    "tests/test_secrets_push_check.py",
     "tests/test_no_inline_suppressions_for_secrets.py",
 )
 

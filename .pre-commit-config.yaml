@@ -55,14 +55,17 @@ repos:
         language: system
         require_serial: true
 
-      # The hook above only checks that findings are *in* the baseline; this
-      # gate requires every entry to be an audited false positive, so a
-      # blindly regenerated baseline cannot smuggle a real secret into a
-      # commit (and therefore into pushed history).
-      - id: secrets-baseline-audited
-        name: secrets baseline audited
-        entry: uv run pytest tests/test_secrets_baseline_audited.py --no-cov -q
+      # The hook above only checks that findings are *in* the baseline. This
+      # gate requires every finding in the commits being pushed to be audited
+      # as a false positive, so no unaudited finding reaches a remote. It runs
+      # at push time, so commits do not wait for an audit, and it reads every
+      # unpushed commit, so a finding added and removed between pushes is
+      # caught too.
+      - id: secrets-push-check
+        name: secrets audited before push
+        entry: uv run python tests/secrets_push_check.py --baseline .secrets.baseline
         language: system
+        stages: [pre-push]
         pass_filenames: false
         always_run: true
 
@@ -95,7 +98,7 @@ repos:
       # Block mypy overrides that silence imports with published type stubs
       - id: mypy-stub-guard
         name: mypy stub guard
-        entry: uv run pytest tests/test_mypy_stub_guard.py --no-cov -q
+        entry: uv run pytest tests/test_mypy_stub_guard.py --no-cov -q -n 0
         language: system
         files: ^pyproject\.toml$
         pass_filenames: false
@@ -105,7 +108,17 @@ repos:
     hooks:
       - id: no-inline-secret-suppressions
         name: no inline secret suppressions
-        entry: uv run pytest tests/test_no_inline_suppressions_for_secrets.py --no-cov -q
+        entry: uv run pytest tests/test_no_inline_suppressions_for_secrets.py --no-cov -q -n 0
+        language: system
+        pass_filenames: false
+        always_run: true
+
+  # Block non-ASCII characters at commit time
+  - repo: local
+    hooks:
+      - id: ascii-only
+        name: ascii only
+        entry: uv run pytest tests/test_ascii_only.py --no-cov -q -n 0
         language: system
         pass_filenames: false
         always_run: true

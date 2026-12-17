@@ -18,7 +18,7 @@
 
 [template]
 url = "git@github.com:DrollRobot/python_repo_template.git"
-commit = "4041c31b6d15e55da1594eefb7b2e952108ce06a"
+commit = "9a061902de7af05ab3705949e856ff6f9f45d5a8"
 
 [values]
 # One entry per token the template substitutes, in file contents and paths.
@@ -28,12 +28,20 @@ copyright_year = "2026"
 github_user = "DrollRobot"
 project = "azure-auth"
 python = "all-supported"
+repo = "azure-auth"
+repo_owner = "DrollRobot"
 
 [features]
 # Optional template features. A declined feature's files are not tracked;
 # switching one after an update has applied it is largely manual.
 # MkDocs site published to GitHub Pages
 mkdocs = true
+# publish the docs site to GitHub Pages: public, even for a private repo
+github_pages = true
+# merge Dependabot security fixes on their own once CI passes
+security_automerge = false
+# cut a patch release with each security fix that reaches users
+security_autorelease = false
 # per-user config.toml package: schema, config CLI, resolver
 config_system = false
 # secret backends behind the config system
@@ -50,8 +58,6 @@ remote_disposable_scripts = true
 ascii_only = true
 # SECURITY.md
 security_policy = true
-# CONTRIBUTING.md
-contributing_guide = true
 # scheduled Azure Container Apps job: image, image workflow, setup script
 container_job = false
 # the project's license

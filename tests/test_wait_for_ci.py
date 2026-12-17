@@ -443,6 +443,98 @@ def test_an_origin_off_github_is_refused_without_showing_the_url(
     assert "pass --repo" in str(caught.value)
 
 
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        ("github_work:owner/repo.git", "github_work"),
+        ("git@github_work:owner/repo.git", "github_work"),
+        ("ssh://git@github_work/owner/repo.git", "github_work"),
+        ("ssh://github_work:2222/owner/repo", "github_work"),
+    ],
+)
+def test_an_ssh_alias_for_github_is_followed(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, url: str, host: str
+) -> None:
+    asked: list[str] = []
+
+    def ssh_hostname(name: str) -> str:
+        asked.append(name)
+        return "github.com"
+
+    monkeypatch.setattr(ci, "_git", lambda *args: url)
+    monkeypatch.setattr(ci, "_ssh_hostname", ssh_hostname)
+
+    assert ci.resolve_repo(None) == REPO
+    assert asked == [host]
+
+
+@pytest.mark.parametrize("resolved", ["gitlab.com", None])
+def test_an_ssh_alias_for_another_host_is_refused(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch, resolved: str | None
+) -> None:
+    monkeypatch.setattr(ci, "_git", lambda *args: "work:owner/repo.git")
+    monkeypatch.setattr(ci, "_ssh_hostname", lambda host: resolved)
+
+    with pytest.raises(ci.CannotCheck, match="pass --repo"):
+        ci.resolve_repo(None)
+
+
+def test_a_host_that_looks_like_an_option_never_reaches_ssh(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_ssh(host: str) -> str:
+        raise AssertionError("ssh was run")
+
+    monkeypatch.setattr(ci, "_git", lambda *args: "-oProxyCommand=x:owner/repo.git")
+    monkeypatch.setattr(ci, "_ssh_hostname", no_ssh)
+
+    with pytest.raises(ci.CannotCheck, match="pass --repo"):
+        ci.resolve_repo(None)
+
+
+def test_ssh_hostname_reads_the_hostname_ssh_would_use(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        out = "user git\nhostname GitHub.com\nport 22\n"
+        return subprocess.CompletedProcess(args, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(ci.shutil, "which", lambda name: "/usr/bin/ssh")
+    monkeypatch.setattr(ci.subprocess, "run", fake_run)
+
+    assert ci._ssh_hostname("github_work") == "github.com"
+    assert calls == [["/usr/bin/ssh", "-G", "github_work"]]
+
+
+def test_ssh_hostname_is_none_when_ssh_fails(
+    ci: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, 255, stdout="", stderr="bad config")
+
+    monkeypatch.setattr(ci.shutil, "which", lambda name: "/usr/bin/ssh")
+    monkeypatch.setattr(ci.subprocess, "run", fake_run)
+
+    assert ci._ssh_hostname("github_work") is None
+
+
+def test_ssh_hostname_is_none_without_ssh(ci: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ci.shutil, "which", lambda name: None)
+
+    assert ci._ssh_hostname("github_work") is None
+
+
+@pytest.mark.integration
+def test_ssh_hostname_runs_the_real_ssh(ci: ModuleType) -> None:
+    # A host no ssh config names resolves to itself. ssh -G does not connect.
+    if ci.shutil.which("ssh") is None:
+        pytest.skip("ssh is not installed")
+    assert ci._ssh_hostname("wait-for-ci-test.invalid") == "wait-for-ci-test.invalid"
+
+
 def test_repo_on_the_command_line_must_be_owner_slash_name(ci: ModuleType) -> None:
     assert ci.resolve_repo("Owner-1/repo.name_2") == "Owner-1/repo.name_2"
     with pytest.raises(ci.CannotCheck, match="OWNER/NAME"):

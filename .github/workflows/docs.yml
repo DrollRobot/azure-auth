@@ -6,31 +6,56 @@ run-name: Docs on ${{ github.ref_name }} ${{ github.event_name }} by @${{ github
 on:
   push:
     branches: [main]
-    paths:
-      - 'docs/**'
-      - 'mkdocs.yml'
-      - 'src/**'
+  workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: pages
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      # The built site is published, so every action here is pinned to a commit.
+      # list version commits: git ls-remote --tags https://github.com/<owner>/<action>
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
         with:
-          enable-cache: true
+          # A published build reads no files that another workflow saved.
+          enable-cache: false
 
       - name: Sync docs dependencies
-        run: uv sync --locked --group docs
+        run: uv sync --locked --no-default-groups --group docs
 
-      - name: Deploy docs
-        run: uv run mkdocs gh-deploy --force
+      - name: Build the site
+        run: uv run zensical build --strict
+
+      - name: Upload the site for the deploy job
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site/
+
+  deploy:
+    needs: build
+    # The site goes live from main only, even when a run is started by hand on
+    # another branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

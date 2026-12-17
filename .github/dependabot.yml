@@ -6,6 +6,7 @@ updates:
   - package-ecosystem: "uv"
     directory: "/"
     target-branch: "develop"
+    assignees: ["DrollRobot"]
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
@@ -13,10 +14,21 @@ updates:
       python-deps:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # below 1.0, Dependabot labels breaking releases as minor
+      - dependency-name: "ruff"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "uv-build"
+        update-types: ["version-update:semver-minor"]
+      - dependency-name: "zensical"
+        update-types: ["version-update:semver-minor"]
 
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "develop"
+    assignees: ["DrollRobot"]
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5

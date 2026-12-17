@@ -7,7 +7,6 @@ on:
   push:
     branches: ['**']
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -51,3 +50,14 @@ jobs:
 
       - name: Offline tests
         run: uv run pytest -m "not live"
+
+  summary:
+    name: CI summary
+    if: ${{ always() }}
+    needs:
+      - check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when a job failed or was cancelled
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
