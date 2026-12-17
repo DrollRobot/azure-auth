@@ -28,6 +28,12 @@ dependencies = [
     "msal-extensions>=1.3.1",
     "platformdirs>=4.11.7",
     "requests>=2.34.2",
+    "certifi>=2026.10.18",  # added by audit-dependencies
+    "idna>=3.15",  # added by audit-dependencies
+    "pyjwt>=2.15.0",  # added by audit-dependencies
+    "urllib3>=2.8.0",  # added by audit-dependencies
+    # httpx2 installs anyio only off emscripten, so audit-dependencies cannot add this floor
+    "anyio>=4.14.2; sys_platform != 'emscripten'",
 ]
 
 [project.optional-dependencies]
@@ -36,6 +42,7 @@ keyvault = [
     "azure-keyvault-certificates>=4.11.2",
     "azure-keyvault-keys>=4.11.2",
     "azure-keyvault-secrets>=4.11.2",
+    "multidict>=6.9.1",  # added by audit-dependencies
 ]
 broker = [
     # no build for Python 3.15 yet. Drop the marker once it does.
@@ -64,6 +71,7 @@ test = [
     "pytest-cov>=7.1,<8",
     "pygments>=2.20.0",  # added by audit-dependencies
     "pytest-xdist>=3.8,<4",
+    "jaraco-context>=6.1.0",  # added by audit-dependencies
 ]
 secrets = [
     "detect-secrets>=1.5,<2",
@@ -87,15 +95,6 @@ dev = [
 [tool.uv]
 # Oldest uv that can install Python 3.15
 required-version = ">=0.13.7"
-# AGENTS: delete this constraint-dependencies list before running audit-dependencies
-# for the first time. audit-dependencies replaces it: it keeps each security floor
-# in the dependency lists and removes it once upstream requires it. Then delete
-# this note.
-constraint-dependencies = [
-    "cryptography>=50.0.0",  # GHSA-g6cj-pr64-35w5; prune when upstream requires it
-    "certifi>=2026.10.19",  # GHSA-6q48-6c7w-9gw2; prune when requests requires it
-    "virtualenv>=21.14.9",  # GHSA-hhxq-47xx-j5xx and 11 more; prune when upstream requires it
-]
 
 [tool.uv.extra-build-variables]
 # PyYAML has no prebuilt cp315 wheel, so on that Python it builds from source, and
@@ -198,3 +197,12 @@ min_confidence = 60
 # because this is a library, vulture falsely flags public functions which are never
 # called. skip public names (one that does not start with "_").
 ignore_names = ["[!_]*"]
+
+[tool.audit-dependencies.transitive]
+anyio = { safe-floor = "4.14.2", used-by = ["httpx2"] }
+certifi = { safe-floor = "2026.10.18", used-by = ["azure-core", "azure-keyvault-certificates", "azure-keyvault-keys", "azure-keyvault-secrets", "azure-mgmt-resource-subscriptions", "detect-secrets", "msal", "msal-extensions", "requests"] }
+idna = { safe-floor = "3.15", used-by = ["aiohttp", "azure-core", "azure-keyvault-certificates", "azure-keyvault-keys", "azure-keyvault-secrets", "azure-mgmt-resource-subscriptions", "detect-secrets", "httpx2", "msal", "msal-extensions", "requests"] }
+jaraco-context = { safe-floor = "6.1.0", used-by = ["keyring"] }
+multidict = { safe-floor = "6.9.1", used-by = ["aiohttp"] }
+pyjwt = { safe-floor = "2.15.0", used-by = ["msal", "msal-extensions"] }
+urllib3 = { safe-floor = "2.8.0", used-by = ["azure-core", "azure-keyvault-certificates", "azure-keyvault-keys", "azure-keyvault-secrets", "azure-mgmt-resource-subscriptions", "detect-secrets", "msal", "msal-extensions", "requests", "types-requests"] }
