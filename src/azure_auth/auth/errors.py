@@ -68,8 +68,12 @@ class AuthError(Exception):
             else ``None``.
         claims: The claims challenge Entra sent, as JSON, for a new sign-in to satisfy; else
             ``None``.
+        partner_error: When a sign-in with the partner account was refused and the customer
+            account was tried next and failed too, the partner's error; this error is the
+            customer's. Else ``None``.
     """
 
+    partner_error: AuthError | None = None
     error: str | None = None
     error_codes: frozenset[int] = frozenset()
     suberror: str | None = None
@@ -338,6 +342,42 @@ def with_entra_answer(error: AuthError, result: Mapping[str, Any] | None) -> Aut
     error.trace_id = _text(result, "trace_id")
     error.claims = _text(result, "claims")
     return error
+
+
+def with_partner_error(error: AuthError, partner: AuthError) -> AuthError:
+    """Attach the partner account's error to the error of the customer account tried after it.
+
+    Args:
+        error: The customer account's error. It keeps its class and its ``__cause__``.
+        partner: The partner account's error.
+
+    Returns:
+        The same error, for raising, with a message that gives both and ``partner_error`` set.
+    """
+    error.args = (f"partner: {partner}; customer: {error}",)
+    error.partner_error = partner
+    return error
+
+
+def refused_by_entra(error: BaseException) -> bool:
+    """Tell whether Entra refused a sign-in, so that another account may be tried.
+
+    Args:
+        error: The error a sign-in raised.
+
+    Returns:
+        ``True`` for :class:`InteractionRequired`, :class:`ConsentRequired` and an
+        :class:`AuthError` made from Entra's answer. ``False`` for everything else, including
+        local errors such as :class:`KeyringLocked` and network errors.
+    """
+    if isinstance(error, InteractionRequired | ConsentRequired):
+        return True
+    local = (
+        CacheEncryptionUnavailable,
+        BrokerUnavailable,
+        AccountSelectionRequired,
+    )
+    return isinstance(error, AuthError) and not isinstance(error, local) and bool(error.error)
 
 
 def error_from_msal_result(
