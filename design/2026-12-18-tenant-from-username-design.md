@@ -101,17 +101,16 @@ Microsoft does not document the user lookup. MSAL calls it internally.
 `tenant` becomes optional for a user flow (a `username` and no credential). When it is not
 given, the constructor:
 
-1. Sends the user lookup for `username` to the sign-in host of each lookup cloud, at the same
-   time.
-2. Takes the first **complete** reply: `NameSpaceType` is not `Unknown`, and `DomainName` and
-   `cloud_instance_name` are present. It does not wait for the other hosts.
+1. Sends the user lookup for `username` to the same sign-in hosts the tenant lookup asks
+   (`_lookup_clouds` in `tenant.py`: `lookup_clouds`, else commercial and US government), at
+   the same time.
+2. Takes the first **complete** reply: `NameSpaceType` is not `Unknown` and `DomainName` is
+   present. It does not wait for the other hosts.
 3. If the reply has `"ConsumerDomain": true`, uses
    `Tenant("9188040d-6c67-4c5b-b112-36a304b66dad", COMMERCIAL)` and makes no tenant lookup.
-4. Otherwise runs the tenant lookup of `DomainName` on the sign-in host that gave the reply,
-   only. The tenant lookup gives the GUID, and GCC High or DoD. The cloud comes from the tenant
-   lookup's answer (`Tenant.from_oidc`), not from `cloud_instance_name`. This never asks a
-   host outside the lookup clouds: a China account found through the commercial host is looked
-   up on the commercial host, which answers for China domain names.
+4. Otherwise passes `DomainName` to the existing tenant lookup, exactly as if the consumer had
+   given it as `tenant=`. The user lookup's only job is to turn the username into a domain name
+   the tenant lookup knows. Its `cloud_instance_name` is not used.
 
 The resulting `Tenant` is the context's `tenant`, the same as if the consumer had given it.
 
@@ -121,9 +120,9 @@ The `ValueError` for a missing tenant names the flow.
 ### get_tenant_context with no tenant
 
 `tenant` becomes optional when `username` is given. `ValueError` when neither is given. With
-`username` only, the customer tenant comes from the same steps as above. With `cloud=` also
-given, the user lookup asks only that cloud's sign-in host, and a tenant found in another cloud
-raises `TenantNotFound`, as a tenant given with a mismatched `cloud=` does today.
+`username` only, the user lookup gives the domain name, and the customer tenant is looked up
+from it by the existing `_look_up(name, cloud)`, as a customer tenant given by domain name is
+today. `cloud=` works as it does today.
 
 A customer account that the user lookup marks as personal (`ConsumerDomain: true`) raises
 `ValueError`, saying to give the customer tenant. GDAP cannot reach the personal-account
@@ -133,16 +132,12 @@ does not name.
 ### Errors
 
 - All hosts that answered gave `Unknown`, or no complete reply: `TenantNotFound`, saying no
-  tenant was found for the username and that the consumer can give `tenant=`. This includes a
-  personal account on its own domain: the user lookup answers `Unknown` for a domain Entra does
-  not know, with no `ConsumerDomain`. The message says that a personal account can give
-  `tenant=Tenant("consumers", COMMERCIAL)`.
+  tenant was found for the username and that the consumer can give `tenant=`.
 - No complete reply and at least one host could not be reached: `NetworkError`, as the tenant
   lookup raises today.
 - A reply in a shape the package does not expect (the endpoint is undocumented): `AuthError`,
   saying to give `tenant=`.
-- `cloud_instance_name` that matches no known cloud: `AuthError`, as `Tenant.from_oidc` does
-  for an unknown cloud.
+- The tenant lookup of `DomainName` raises what it raises today.
 
 ### Public API
 
@@ -168,19 +163,14 @@ does not name.
   every request.
 - The personal-account case is detected by `ConsumerDomain`, not by the `9cd80435-…` GUID, so
   the tenant lookup is skipped.
-- A customer context found from `username` only uses the cloud the tenant lookup finds, as if
-  the consumer had passed it as `cloud=`.
-- The tenant lookup goes to the host that answered the user lookup, not to the host of the
-  cloud the reply names, so no unnamed host is asked.
 - A personal customer account given without a tenant raises `ValueError`.
-- A personal account on a domain of its own gets `TenantNotFound`, with a message naming
-  `Tenant("consumers", COMMERCIAL)`. Treating every `Unknown` reply as personal would hide typos.
 
 ## Known limit
 
 The package does not check what a personal account can do at the personal-account tenant. The
 default client ids are apps for work accounts, and ARM and Exchange are likely to refuse its
-tokens. The first request then fails with Entra's error. This was not tested.
+tokens. The first request then fails with Entra's error. Testing what a personal account can
+do there is deferred: this feature builds the sign-in, and the user tests the rest later.
 
 ## Left to the builder
 
@@ -188,4 +178,4 @@ tokens. The first request then fails with Entra's error. This was not tested.
 - How a repeated `get_tenant_context(username=...)` call finds the context it made before
   without running the lookups again (today `_look_up` keeps tenant lookups by name).
 - Fakes for the user lookup in the unit tests, and a live test that signs in with `username`
-  only.
+  only, with a work account.
