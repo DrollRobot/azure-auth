@@ -1660,3 +1660,20 @@ def test_a_user_lookup_error_comes_out_of_the_constructor(
     fake_user_lookup.error = TenantNotFound("no tenant for that username", name=USER)
     with pytest.raises(TenantNotFound, match="no tenant for that username"):
         AuthContext(username=USER)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "hint"),
+    [
+        ({"username": USER}, "find it from the username"),
+        ({"managed_identity": True}, "or give cloud= instead"),
+        ({"client_id": "app", "client_secret": "s3cret"}, "an app flow needs its tenant"),
+    ],
+    ids=["user", "managed-identity", "app"],
+)
+def test_an_empty_tenant_gets_the_hint_for_its_flow(kwargs: dict[str, Any], hint: str) -> None:
+    with pytest.raises(ValueError, match="tenant is empty") as caught:
+        AuthContext("", **kwargs)
+    assert hint in str(caught.value)
+    if "username" not in kwargs:
+        assert "username" not in str(caught.value)

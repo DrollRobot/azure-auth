@@ -564,8 +564,6 @@ class AuthContext:
             raise ValueError(
                 "cloud= is only for managed_identity=True; a tenant's cloud is looked up"
             )
-        if tenant == "":
-            raise ValueError("tenant is empty; leave it out to find it from the username")
         if isinstance(tenant, str) and tenant.lower() in MULTI_TENANT_AUTHORITIES:
             raise ValueError(
                 f"{tenant!r} names no single tenant to look up; pass Tenant({tenant!r}, cloud)"
@@ -580,6 +578,14 @@ class AuthContext:
             certificate_password=certificate_password,
             managed_identity_client_id=managed_identity_client_id,
         )
+        if tenant == "":
+            if managed_identity:
+                hint = "give the tenant, or give cloud= instead"
+            elif credential is not None:
+                hint = "an app flow needs its tenant"
+            else:
+                hint = "leave it out to find it from the username"
+            raise ValueError(f"tenant is empty; {hint}")
         if managed_identity:
             if client_id is not None and as_guid(client_id) is None:
                 raise ValueError(f"A managed identity's client id is a GUID; got {client_id!r}")
