@@ -217,6 +217,35 @@ await customer_auth.aio.login_all(graph, exchange)  # async clients
   succeeded, the call raises that error and leaves no account chosen for any client. The
   caller can call it again. Tokens already received stay in the cache.
 
+#### Trying the partner sign-in without a window
+
+```python
+customer_auth.login_all(graph, exchange, silent=True)
+```
+
+A caller may need to know whether the partner sign-in works without showing anything, for
+example a job with nobody at the screen, or a caller that decides when and on which thread
+sign-in windows open.
+
+- With `silent=True`, the call tries the partner sign-in for every client and never opens a
+  window.
+- Steps 1 and 2 never sign the partner in. A failure that needs a partner sign-in is raised.
+  The silent request to the partner tenant in step 2 is still made, and the message of the
+  raised error says whether the partner's saved sign-in still works.
+- A Graph client with `grant_when_possible=True` still tries to add its missing scopes through
+  the partner account. Those requests open no window.
+- If every client succeeds, the context uses the partner account for every client, as without
+  `silent=True`.
+- If any client fails, the call raises the partner error and chooses no account for any client.
+  It never falls back to the customer account.
+- The caller then calls `login_all()` without `silent=True` on the thread where it wants
+  windows. That call tries the partner sign-in again, which costs one token request for each
+  client, and falls back as described above.
+- The other rules of `login_all()` apply: it raises `ValueError` once an account is chosen, and
+  it checks the clients passed in.
+- `silent=True` is also accepted on a context created without `username=`. There it gets a new
+  token from Entra for every client without a window, and raises any failure.
+
 ### When both sign-ins fail
 
 The context raises the customer sign-in's error. The partner sign-in's error is attached to it,
