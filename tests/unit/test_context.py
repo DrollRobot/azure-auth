@@ -30,7 +30,7 @@ from azure_auth import (
     TenantNotFound,
 )
 from azure_auth.auth.credentials import CertStoreCredential
-from azure_auth.auth.tenant import PERSONAL_ACCOUNT_TENANT
+from azure_auth.auth.tenant import DEFAULT_LOOKUP_TIMEOUT, PERSONAL_ACCOUNT_TENANT
 from azure_auth.clouds import COMMERCIAL, US_GOV, US_GOV_DOD
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID, GRAPH_CLI_CLIENT_ID
 from tests.fakes import (
@@ -1677,3 +1677,38 @@ def test_an_empty_tenant_gets_the_hint_for_its_flow(kwargs: dict[str, Any], hint
     assert hint in str(caught.value)
     if "username" not in kwargs:
         assert "username" not in str(caught.value)
+
+
+# ---------------------------------------------------------------------------- lookup timeout
+
+
+def test_the_contexts_lookups_use_the_lookups_default_timeout(
+    fake_lookup: FakeLookup, fake_user_lookup: FakeUserLookup
+) -> None:
+    AuthContext(username=USER)
+    assert fake_user_lookup.timeouts == [DEFAULT_LOOKUP_TIMEOUT]
+    assert fake_lookup.timeouts == [DEFAULT_LOOKUP_TIMEOUT]
+
+
+def test_every_lookup_the_context_runs_uses_lookup_timeout(
+    fake_lookup: FakeLookup, fake_user_lookup: FakeUserLookup
+) -> None:
+    auth = AuthContext(username=USER, lookup_timeout=2.5)
+    auth.get_tenant_context(CUSTOMER)
+    auth.get_tenant_context(CUSTOMER, username="admin@customer.example", cloud="USGov")
+    auth.get_tenant_context(username="admin@other.example")
+    AuthContext(TENANT, username=USER, lookup_timeout=2.5)
+
+    assert set(fake_user_lookup.timeouts) == {2.5}
+    assert set(fake_lookup.timeouts) == {2.5}
+    assert len(fake_user_lookup.timeouts) == 2
+    assert len(fake_lookup.timeouts) == 5
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_a_lookup_timeout_that_is_not_positive_is_refused(
+    fake_lookup: FakeLookup, timeout: float
+) -> None:
+    with pytest.raises(ValueError, match="lookup_timeout"):
+        AuthContext(TENANT, username=USER, lookup_timeout=timeout)
+    assert fake_lookup.calls == []

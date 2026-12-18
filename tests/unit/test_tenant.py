@@ -16,7 +16,12 @@ import httpx2
 import pytest
 
 from azure_auth import AmbiguousTenant, AuthError, NetworkError, Tenant, TenantNotFound
-from azure_auth.auth.tenant import PERSONAL_ACCOUNT_TENANT, UserRealm, look_up_user_realm
+from azure_auth.auth.tenant import (
+    DEFAULT_LOOKUP_TIMEOUT,
+    PERSONAL_ACCOUNT_TENANT,
+    UserRealm,
+    look_up_user_realm,
+)
 from azure_auth.clouds import CHINA, COMMERCIAL, US_GOV, US_GOV_DOD, Cloud
 from tests.fake_http import Recorder, ok
 
@@ -752,3 +757,23 @@ def test_a_personal_address_is_not_found_in_a_cloud_without_personal_accounts() 
     assert Tenant.lookup_user(
         "someone@gmail.com", COMMERCIAL, transport=recorder.transport
     ) == Tenant(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
+
+
+# ---------------------------------------------------------------------------- timeout
+
+
+def test_the_lookups_wait_ten_seconds_by_default() -> None:
+    # Each sign-in host answered both lookups in under 0.7 s (measured 2026-12-18).
+    assert DEFAULT_LOOKUP_TIMEOUT == 10.0
+    recorder = realm_by_host({COM: MANAGED, US: MANAGED}, oidc=COMMERCIAL_OIDC)
+
+    Tenant.lookup_user("admin@contoso.com", transport=recorder.transport)
+
+    assert {request.extensions["timeout"]["read"] for request in recorder.requests} == {10.0}
+    assert {request.extensions["timeout"]["connect"] for request in recorder.requests} == {10.0}
+
+
+def test_a_lookup_takes_another_timeout() -> None:
+    recorder = realm_by_host({COM: MANAGED, US: MANAGED}, oidc=COMMERCIAL_OIDC)
+    Tenant.lookup_user("admin@contoso.com", timeout=2.5, transport=recorder.transport)
+    assert {request.extensions["timeout"]["read"] for request in recorder.requests} == {2.5}

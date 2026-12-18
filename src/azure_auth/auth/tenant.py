@@ -84,6 +84,11 @@ _LOCAL_PART_PATTERN = re.compile(r"[^\s/?#%\\@]+")
 # username's domain as typed, and it never sets ConsumerDomain.
 _OTHER_CLOUD = "CloudFederated"
 
+# Seconds each lookup request may take to connect and to answer. Each sign-in host answered
+# both lookups in under 0.7 seconds (measured 2026-12-18); a host whose traffic the network
+# drops costs this long.
+DEFAULT_LOOKUP_TIMEOUT = 10.0
+
 # Microsoft's tenant for personal Microsoft accounts, the one the "consumers" address names.
 PERSONAL_ACCOUNT_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
@@ -268,7 +273,7 @@ class Tenant:
         cloud: Cloud | None = None,
         *,
         clouds: Iterable[Cloud | str] | None = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_LOOKUP_TIMEOUT,
         transport: httpx2.BaseTransport | None = None,
     ) -> Tenant:
         """Look up any tenant by GUID or domain name, without signing in.
@@ -299,7 +304,7 @@ class Tenant:
                 constants or names (``Commercial``, ``USGov``, ``USGovDoD``, ``China``), in
                 the order to ask them. Commercial and US government by default. A tenant in
                 a cloud left out is found only if another cloud's host happens to know it.
-            timeout: Timeout for each request, in seconds.
+            timeout: Timeout for each request, in seconds (default 10).
             transport: Custom ``httpx2`` transport, mainly for tests.
 
         Returns:
@@ -382,7 +387,7 @@ class Tenant:
         cloud: Cloud | None = None,
         *,
         clouds: Iterable[Cloud | str] | None = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_LOOKUP_TIMEOUT,
         transport: httpx2.BaseTransport | None = None,
     ) -> Tenant:
         """Look up the tenant of an account by its username, without signing in.
@@ -406,7 +411,7 @@ class Tenant:
             username: The account's user principal name or email address.
             cloud: The cloud to find the tenant in; see :meth:`lookup`.
             clouds: The clouds whose sign-in hosts both lookups ask; see :meth:`lookup`.
-            timeout: Timeout for each request, in seconds.
+            timeout: Timeout for each request, in seconds (default 10).
             transport: Custom ``httpx2`` transport, mainly for tests.
 
         Returns:
@@ -458,7 +463,7 @@ def look_up_user_realm(
     cloud: Cloud | None = None,
     *,
     clouds: Iterable[Cloud | str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = DEFAULT_LOOKUP_TIMEOUT,
     transport: httpx2.BaseTransport | None = None,
 ) -> UserRealm:
     """Ask the sign-in hosts which domain a username belongs to, without signing in.
@@ -477,7 +482,7 @@ def look_up_user_realm(
         cloud: The cloud the tenant lookup will look in, or ``None``; see :meth:`Tenant.lookup`.
         clouds: The clouds whose sign-in hosts are asked; commercial and US government by
             default.
-        timeout: Timeout for each request, in seconds.
+        timeout: Timeout for each request, in seconds (default 10).
         transport: Custom ``httpx2`` transport, mainly for tests.
 
     Returns:

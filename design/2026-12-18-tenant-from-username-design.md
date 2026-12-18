@@ -151,7 +151,7 @@ does not name.
 ### Public API
 
 - A classmethod next to `Tenant.lookup()`, for example `Tenant.lookup_user(username, *,
-  clouds=None, timeout=30.0, transport=None)`, that runs steps 1 to 4. Consumers can call it
+  clouds=None, timeout=DEFAULT_LOOKUP_TIMEOUT, transport=None)`, that runs steps 1 to 4. Consumers can call it
   to check an account's tenant before signing in, as they call `Tenant.lookup()` today.
 - `AuthContext.__init__` and `get_tenant_context()` call it.
 

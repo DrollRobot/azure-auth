@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Sign-in with a key in a Linux TPM is not supported yet.
 - `get_tenant_context(tenant, username=...)` signs in with that customer account where Entra
   refuses the GDAP sign-in.
+- `AuthContext(lookup_timeout=...)` sets how long each tenant lookup the context runs waits
+  for a sign-in host, including those of `get_tenant_context()`.
 
 ### Changed
 
@@ -25,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a user sign-in: they find it from the username. `Tenant.lookup_user()` runs the same
   lookup on its own. A personal Microsoft account address signs in at the personal-account
   tenant.
+- A tenant lookup waits up to 10 seconds for a sign-in host, not 30.
 - The Windows certificate script is now `TPMEntraCertificate.ps1`, and also lists, exports and
   removes certificates. Run `TPMEntraCertificate.ps1 -New` where you ran
   `New-TPMEntraCertificate.ps1`.
@@ -33,7 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in again.
 
 - A tenant lookup no longer asks the China sign-in host unless China is named, in `cloud`,
-  `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits 30 seconds.
+  `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits for the
+  timeout.
   A name that is a tenant in China and in another cloud now finds the other cloud's tenant
   instead of raising `AmbiguousTenant`.
 

@@ -62,6 +62,7 @@ from azure_auth.auth.errors import (
     with_entra_answer,
 )
 from azure_auth.auth.tenant import (
+    DEFAULT_LOOKUP_TIMEOUT,
     MULTI_TENANT_AUTHORITIES,
     Tenant,
     UserRealm,
@@ -350,6 +351,7 @@ class _Given:
         before_browser_opens: Called right before each browser window opens, or ``None``.
         lookup_clouds: The clouds whose sign-in hosts lookups ask, or ``None`` for the
             lookup's default.
+        lookup_timeout: Seconds each lookup request may take.
     """
 
     tenant: str | Tenant | None
@@ -365,6 +367,7 @@ class _Given:
     browser: tuple[str, ...] | None
     before_browser_opens: Callable[[], object] | None
     lookup_clouds: tuple[Cloud, ...] | None
+    lookup_timeout: float
 
 
 class AuthContext:
@@ -414,6 +417,7 @@ class AuthContext:
         browser: str | Path | Sequence[str] | None = None,
         before_browser_opens: Callable[[], object] | None = None,
         lookup_clouds: Iterable[Cloud | str] | None = None,
+        lookup_timeout: float = DEFAULT_LOOKUP_TIMEOUT,
     ) -> None:
         """Configure the context, looking the tenant up when it is given as a string or not at all.
 
@@ -512,13 +516,17 @@ class AuthContext:
                 :meth:`get_tenant_context`, as :class:`~azure_auth.Cloud` constants or
                 names. Commercial and US government by default. Leave out a cloud no tenant
                 of yours is in, so a host that does not answer costs no timeout.
+            lookup_timeout: Seconds each lookup request may take to connect and to answer,
+                here and in :meth:`get_tenant_context` (default 10, the lookups' own
+                default). A sign-in host whose traffic the network drops costs this long.
 
         Raises:
             ValueError: If the arguments do not describe exactly one flow, ``browser`` or
                 ``before_browser_opens`` is given for an app flow, ``browser`` names no
-                program, ``lookup_clouds`` is empty or names an unknown cloud, ``tenant``
-                is empty, or is left out for an app flow, or ``username`` is not a username
-                when the tenant is to be found from it, or ``tenant`` is a multi-tenant
+                program, ``lookup_clouds`` is empty or names an unknown cloud,
+                ``lookup_timeout`` is not more than 0, ``tenant`` is empty, or is left out
+                for an app flow, or ``username`` is not a username when the tenant is to be
+                found from it, or ``tenant`` is a multi-tenant
                 authority such as ``organizations``, which has nothing to
                 look up: build its :class:`Tenant` by hand; or a managed identity is given
                 neither ``tenant`` nor ``cloud``, or both, or any sign-in argument, or
@@ -578,6 +586,8 @@ class AuthContext:
             certificate_password=certificate_password,
             managed_identity_client_id=managed_identity_client_id,
         )
+        if lookup_timeout <= 0:
+            raise ValueError(f"lookup_timeout must be more than 0 seconds; got {lookup_timeout}")
         if tenant == "":
             if managed_identity:
                 hint = "give the tenant, or give cloud= instead"
@@ -627,17 +637,22 @@ class AuthContext:
             browser=None if browser is None else _browser_command(browser),
             before_browser_opens=before_browser_opens,
             lookup_clouds=_lookup_clouds(lookup_clouds),
+            lookup_timeout=lookup_timeout,
         )
         self._can_prompt = True
         self._home = self
         if isinstance(tenant, Tenant):
             self._tenant = tenant
         elif tenant is not None:
-            self._tenant = Tenant.lookup(tenant, clouds=self._given.lookup_clouds)
+            self._tenant = Tenant.lookup(
+                tenant, clouds=self._given.lookup_clouds, timeout=lookup_timeout
+            )
         elif self._given.cloud is not None:
             self._tenant = Tenant(None, self._given.cloud)
         elif username:
-            self._tenant = Tenant.lookup_user(username, clouds=self._given.lookup_clouds)
+            self._tenant = Tenant.lookup_user(
+                username, clouds=self._given.lookup_clouds, timeout=lookup_timeout
+            )
         else:  # pragma: no cover (refused above; for the type checker)
             raise ValueError("tenant is required")
         self._init_state()
@@ -924,9 +939,16 @@ class AuthContext:
         found = self._lookups.get(key)
         if found is None:
             if cloud is None:
-                found = Tenant.lookup(name, self._tenant.cloud, clouds=self._given.lookup_clouds)
+                found = Tenant.lookup(
+                    name,
+                    self._tenant.cloud,
+                    clouds=self._given.lookup_clouds,
+                    timeout=self._given.lookup_timeout,
+                )
             else:
-                found = Tenant.lookup(name, cloud, clouds=(cloud,))
+                found = Tenant.lookup(
+                    name, cloud, clouds=(cloud,), timeout=self._given.lookup_timeout
+                )
             self._lookups[key] = found
         return found
 
@@ -950,10 +972,15 @@ class AuthContext:
         if found is None:
             if cloud is None:
                 found = look_up_user_realm(
-                    username, self._tenant.cloud, clouds=self._given.lookup_clouds
+                    username,
+                    self._tenant.cloud,
+                    clouds=self._given.lookup_clouds,
+                    timeout=self._given.lookup_timeout,
                 )
             else:
-                found = look_up_user_realm(username, cloud, clouds=(cloud,))
+                found = look_up_user_realm(
+                    username, cloud, clouds=(cloud,), timeout=self._given.lookup_timeout
+                )
             self._user_realms[key] = found
         return found
 

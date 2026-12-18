@@ -139,6 +139,19 @@ Passing the cloud as the second argument, as in `Tenant.lookup("contoso.cn", CHI
 asks that cloud's host. A context's `lookup_clouds` also applies to its `get_tenant_context()`
 lookups.
 
+## Change how long the lookup waits
+
+Each lookup request waits up to 10 seconds for a sign-in host to connect and answer. The
+sign-in hosts usually answer in under a second, so the limit matters only when a network
+silently drops the traffic to a host. Give another limit, in seconds:
+
+```python
+tenant = Tenant.lookup("contoso.com", timeout=5)
+
+# Every lookup the context runs, including those of get_tenant_context().
+auth = AuthContext(username="admin@contoso.com", lookup_timeout=5)
+```
+
 ## When the lookup fails
 
 If the lookup can't find the tenant's cloud, creating the context raises one of these:

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from azure_auth import Tenant
-from azure_auth.auth.tenant import UserRealm, as_guid
+from azure_auth.auth.tenant import DEFAULT_LOOKUP_TIMEOUT, UserRealm, as_guid
 from azure_auth.clouds import COMMERCIAL, Cloud
 
 Result = dict[str, Any]
@@ -228,6 +228,7 @@ class FakeLookup:
     error: Exception | None = None
     calls: list[tuple[str, Cloud | None]] = field(default_factory=list)
     clouds_asked: list[tuple[Cloud, ...] | None] = field(default_factory=list)
+    timeouts: list[float] = field(default_factory=list)
 
     def __call__(
         self,
@@ -235,16 +236,17 @@ class FakeLookup:
         cloud: Cloud | None = None,
         *,
         clouds: tuple[Cloud, ...] | None = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_LOOKUP_TIMEOUT,
         transport: object = None,
     ) -> Tenant:
         """Record the lookup and find the tenant in ``cloud``, or raise ``error``.
 
-        ``timeout`` and ``transport`` are taken, as :meth:`Tenant.lookup_user` passes them on,
-        and ignored.
+        ``timeout`` is recorded; ``transport`` is taken, as :meth:`Tenant.lookup_user` passes it
+        on, and ignored.
         """
         self.calls.append((name, cloud))
         self.clouds_asked.append(clouds)
+        self.timeouts.append(timeout)
         if self.error is not None:
             raise self.error
         oidc = {"tenant_region_sub_scope": self.region_sub_scope}
@@ -267,6 +269,7 @@ class FakeUserLookup:
     consumer: bool = False
     error: Exception | None = None
     calls: list[tuple[str, Cloud | None, tuple[Cloud, ...] | None]] = field(default_factory=list)
+    timeouts: list[float] = field(default_factory=list)
 
     def __call__(
         self,
@@ -274,11 +277,12 @@ class FakeUserLookup:
         cloud: Cloud | None = None,
         *,
         clouds: tuple[Cloud, ...] | None = None,
-        timeout: float = 30.0,
+        timeout: float = DEFAULT_LOOKUP_TIMEOUT,
         transport: object = None,
     ) -> UserRealm:
         """Record the lookup and give the username's domain, or raise ``error``."""
         self.calls.append((username, cloud, clouds))
+        self.timeouts.append(timeout)
         if self.error is not None:
             raise self.error
         return UserRealm(domain=username.rpartition("@")[2].lower(), consumer=self.consumer)
