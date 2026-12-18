@@ -25,6 +25,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -617,6 +618,11 @@ class AuthContext:
         self._lookups: dict[str, Tenant] = {}
         self._guard = threading.Lock()
         self._aio: AsyncAuthContext | None = None
+        # On a home context: the interactive sign-ins that returned a token, per client id,
+        # and the partner sign-ins running now, per client id and reauthenticate, for the
+        # requests that wait for them (_sign_in_partner).
+        self._sign_ins: dict[str, int] = {}
+        self._signing_in: dict[tuple[str, bool], Future[None]] = {}
 
     def __repr__(self) -> str:
         """Describe the context without revealing credentials.
@@ -1176,6 +1182,97 @@ class AuthContext:
             self._from_entra[key] = result.get("token_source") == _SOURCE_ENTRA
             return info
 
+    def _sign_in_count(self, client_id: str) -> int:
+        """Count the interactive sign-ins on this context that returned a token.
+
+        A request the cache or the refresh token answered is not counted, and neither is a
+        window that returned no token or signed in somebody else.
+
+        Args:
+            client_id: Client id the sign-ins were for.
+
+        Returns:
+            The number of such sign-ins for ``client_id``, whoever asked for them.
+        """
+        with self._guard:
+            return self._sign_ins.get(client_id, 0)
+
+    def _sign_in_partner(
+        self, client_id: str, resource: str, *, reauthenticate: bool, seen: int
+    ) -> None:
+        """Sign the partner in for a client id, sharing one window between requests.
+
+        Requests that want the partner signed in at the same moment would each open a window;
+        this opens one. A sign-in newer than the one the caller saw does for the caller too.
+        A sign-in already running for ``client_id`` and ``reauthenticate`` is waited for, and
+        its outcome taken. Otherwise :meth:`login` runs for ``<resource>/.default``, which
+        asks only for what the tenant has granted already. Its entry is removed once it ends,
+        so a request after a failed sign-in opens a new window.
+
+        Args:
+            client_id: Client id to sign in to.
+            resource: Resource the sign-in is for, such as ``https://graph.microsoft.com``.
+            reauthenticate: Have Entra ask for the password again (``login(reauthenticate=)``).
+            seen: :meth:`_sign_in_count` for ``client_id`` as the caller read it before its
+                own request; a higher count now is a newer sign-in.
+
+        Raises:
+            AuthError: If the sign-in failed, here or in the request whose window was waited
+                for: the same error for every request that waited. A sign-in interrupted by a
+                non-``Exception``, such as ``KeyboardInterrupt``, raises that in the thread
+                that opened the window, and an ``AuthError`` caused by it in the others.
+            NetworkError: If Entra ID could not be reached.
+        """
+        key = (client_id, reauthenticate)
+        with self._guard:
+            if self._sign_ins.get(client_id, 0) > seen:
+                return
+            running = self._signing_in.get(key)
+            if running is None:
+                future: Future[None] = Future()
+                self._signing_in[key] = future
+        if running is not None:
+            try:
+                running.result()
+            except Exception:
+                raise
+            except BaseException as exc:
+                # The interruption belongs to the thread that opened the window.
+                raise AuthError(
+                    f"The partner sign-in was interrupted ({type(exc).__name__})"
+                ) from exc
+            return
+        try:
+            self.login(
+                client_id=client_id,
+                scopes=[f"{resource}/.default"],
+                reauthenticate=reauthenticate,
+            )
+        except BaseException as exc:
+            self._end_partner_sign_in(key, future, exc)
+            raise
+        self._end_partner_sign_in(key, future, None)
+
+    def _end_partner_sign_in(
+        self, key: tuple[str, bool], future: Future[None], error: BaseException | None
+    ) -> None:
+        """Remove a finished partner sign-in, then give its outcome to the requests waiting.
+
+        The entry goes first, so a request that comes after a failure opens a new window
+        instead of taking the failure.
+
+        Args:
+            key: The sign-in's client id and ``reauthenticate``.
+            future: The future the waiting requests wait on.
+            error: The error the sign-in raised, or ``None`` when it succeeded.
+        """
+        with self._guard:
+            del self._signing_in[key]
+        if error is None:
+            future.set_result(None)
+        else:
+            future.set_exception(error)
+
     def _app(self, client_id: str, *, use_broker: bool = False) -> Any:
         """Return the memoised MSAL application for a client id.
 
@@ -1490,6 +1587,9 @@ class AuthContext:
         if "access_token" not in result:
             raise error_from_msal_result(result, tenant=self._tenant, scopes=scopes)
         self._check_signed_in_user(result)
+        # Only a context that may prompt gets this far.
+        with self._guard:
+            self._sign_ins[client_id] = self._sign_ins.get(client_id, 0) + 1
         return result
 
     def _interactive(
