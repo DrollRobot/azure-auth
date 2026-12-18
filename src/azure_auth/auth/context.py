@@ -86,8 +86,9 @@ _DEFAULT_BROWSER_TIMEOUT_SECONDS = 120
 
 _TokenKey = tuple[str, frozenset[str]]
 
-# What a customer context was made with, beyond its tenant and username: the customer's cloud
-# as asked for or defaulted, the caller's before_browser_opens and retry_partner.
+# What a customer context was made with, beyond its tenant and username: the cloud the
+# customer tenant is in (as given, looked up or defaulted), the caller's before_browser_opens
+# and retry_partner.
 _CustomerSettings = tuple[Cloud, Callable[[], object] | None, bool]
 
 # The client id a managed identity's tokens are remembered under. The identity endpoint takes
@@ -637,6 +638,10 @@ class AuthContext:
         # On a customer context (get_tenant_context with username=): the account each client
         # and client id uses. None on every other context.
         self._choices: fallback.Choices | None = None
+        # On the customer account's context of one: run before each interactive sign-in,
+        # broker or browser, to log why the customer account signs in. None on every other
+        # context.
+        self._before_sign_in: Callable[[], None] | None = None
 
     def __repr__(self) -> str:
         """Describe the context without revealing credentials.
@@ -826,9 +831,12 @@ class AuthContext:
             found = self._look_up(tenant, customer_cloud)
             guid = found.guid
         if username is not None:
-            asked_cloud = customer_cloud or self._tenant.cloud
-            customer_tenant = found or Tenant(guid, asked_cloud)
-            settings: _CustomerSettings = (asked_cloud, before_browser_opens, retry_partner)
+            customer_tenant = found or Tenant(guid, customer_cloud or self._tenant.cloud)
+            settings: _CustomerSettings = (
+                customer_tenant.cloud,
+                before_browser_opens,
+                retry_partner,
+            )
             return self._customer_context(customer_tenant, username, settings)
         if guid == self._tenant.id:
             return self
@@ -931,14 +939,13 @@ class AuthContext:
             self._given,
             tenant=tenant,
             username=username,
-            before_browser_opens=fallback.customer_window_hook(
-                tenant, username, before_browser_opens
-            ),
+            before_browser_opens=before_browser_opens,
         )
         customer._tenant = tenant
         customer._can_prompt = True
         customer._home = customer
         customer._init_state()
+        customer._before_sign_in = fallback.customer_sign_in_hook(tenant, username)
         partner_cloud = self._home.tenant.cloud
         partner: AuthContext | None = None
         quiet: AuthContext | None = None
@@ -948,8 +955,9 @@ class AuthContext:
             quiet = self._partner_view(tenant, signs_in=False)
         else:
             skipped = AuthError(
-                f"Tenant {tenant} is in the {tenant.cloud.name} cloud and the partner in the "
-                f"{partner_cloud.name} cloud, so the partner sign-in is not tried."
+                f"Tenant {tenant} is in the {tenant.cloud.name} cloud, and the partner in the "
+                f"{partner_cloud.name} cloud: the partner sign-in works only in the partner's "
+                "cloud."
             )
         context = AuthContext.__new__(AuthContext)
         context._given = self._given
@@ -2016,6 +2024,8 @@ class AuthContext:
         Raises:
             BrokerUnavailable: If the broker fails and ``broker_fallback`` is off.
         """
+        if self._before_sign_in is not None:
+            self._before_sign_in()
         # With select_account the broker skips its silent attempts and drops the login hint
         # (msal 1.39).
         prompt: str | None = None

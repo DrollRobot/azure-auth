@@ -44,9 +44,10 @@ _LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-# The partner error a customer sign-in is running for, on this thread or task, so that the
-# customer context's window hook can log it (Choices.announce, customer_window_hook).
-_ANNOUNCED: contextvars.ContextVar[AuthError | None] = contextvars.ContextVar(
+# The partner error a customer sign-in is running for, on this thread or task, and whether the
+# partner sign-in was tried, so that the customer context's sign-in hook can log it
+# (Choices.announce, customer_sign_in_hook).
+_ANNOUNCED: contextvars.ContextVar[tuple[AuthError, bool] | None] = contextvars.ContextVar(
     "azure_auth_partner_error", default=None
 )
 
@@ -257,35 +258,43 @@ def through_partner(
     return view._acquire_once(scopes, client_id, claims, force_refresh, pick_account=False)
 
 
-def customer_window_hook(
-    tenant: Tenant, username: str, before_browser_opens: Callable[[], object] | None
-) -> Callable[[], None]:
-    """Build the customer context's ``before_browser_opens``.
+def customer_sign_in_hook(tenant: Tenant, username: str) -> Callable[[], None]:
+    """Build the hook the customer account's context runs before each interactive sign-in.
+
+    The context runs it before the broker or the browser is asked to sign in
+    (:meth:`AuthContext._interactive`), so nothing is logged when the cache answers.
 
     Args:
         tenant: The customer tenant.
         username: The customer account.
-        before_browser_opens: The caller's own hook, or ``None``.
 
     Returns:
-        A hook that, when the window opens for a fallback (:meth:`Choices.announce`), logs the
-        partner's error at INFO, and then calls ``before_browser_opens``, if any.
+        A hook that, during a fallback (:meth:`Choices.announce`), logs the partner's error at
+        INFO, saying whether the partner sign-in failed or was not tried.
     """
 
-    def before_customer_window() -> None:
-        """Log why the customer account signs in, then run the caller's hook."""
-        partner_error = _ANNOUNCED.get()
-        if partner_error is not None:
+    def before_customer_sign_in() -> None:
+        """Log why the customer account signs in."""
+        announced = _ANNOUNCED.get()
+        if announced is None:
+            return
+        partner_error, tried = announced
+        if tried:
             _LOGGER.info(
                 "The partner sign-in to tenant %s failed (%s); signing in as %s",
                 tenant,
                 partner_error,
                 username,
             )
-        if before_browser_opens is not None:
-            before_browser_opens()
+        else:
+            _LOGGER.info(
+                "The partner sign-in to tenant %s was not tried (%s); signing in as %s",
+                tenant,
+                str(partner_error).rstrip(". "),
+                username,
+            )
 
-    return before_customer_window
+    return before_customer_sign_in
 
 
 class Choices:
@@ -454,8 +463,9 @@ class Choices:
     def announce(self, error: AuthError) -> Iterator[None]:
         """Have a customer window opened in this block log the partner's error first.
 
-        The window hook of :attr:`customer` (:func:`customer_window_hook`) reads it, on the
-        thread that opens the window, so nothing is logged when the cache answers.
+        The sign-in hook of :attr:`customer` (:func:`customer_sign_in_hook`) reads it, on the
+        thread that signs in, so nothing is logged when the cache answers. When ``error`` is
+        :attr:`skipped`, the line says the partner sign-in was not tried.
 
         Args:
             error: The partner's error.
@@ -463,7 +473,7 @@ class Choices:
         Yields:
             Nothing.
         """
-        token = _ANNOUNCED.set(error)
+        token = _ANNOUNCED.set((error, error is not self.skipped))
         try:
             yield
         finally:
@@ -480,14 +490,16 @@ class Choices:
             What ``sign_in`` returned.
 
         Raises:
-            AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`).
+            AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`);
+                its message says the partner sign-in was not tried when ``error`` is
+                :attr:`skipped`.
             NetworkError: If Entra ID could not be reached.
         """
         with self.announce(error):
             try:
                 return sign_in()
             except AuthError as exc:
-                with_partner_error(exc, error)
+                with_partner_error(exc, error, tried=error is not self.skipped)
                 raise
 
     # ------------------------------------------------------------------ requests on the context
@@ -553,8 +565,8 @@ class Choices:
                 else:
                     self.choose(client_id, self.partner, None)
                     return token
-            if partner_error is None:  # pragma: no cover (no partner view means skipped is set)
-                raise AuthError("The customer context has neither a partner view nor a reason")
+            # Without a partner view, skipped is set, and straight_to_customer() returned it.
+            assert partner_error is not None  # noqa: S101
             consent = isinstance(partner_error, ConsentRequired)
             token = self.customer_sign_in(
                 partner_error,

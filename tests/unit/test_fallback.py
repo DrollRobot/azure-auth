@@ -29,7 +29,15 @@ from azure_auth.auth.errors import (
 from azure_auth.clouds import COMMERCIAL, US_GOV
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
 from azure_auth.errors import NetworkError
-from tests.fakes import Call, FakeMsal, Result, error_result, tenant_guid, token_result
+from tests.fakes import (
+    Call,
+    FakeLookup,
+    FakeMsal,
+    Result,
+    error_result,
+    tenant_guid,
+    token_result,
+)
 from tests.fallback_fakes import (
     CUSTOMER,
     CUSTOMER_GUID,
@@ -821,6 +829,20 @@ def test_settings_without_a_username_are_refused(
         partner_home().get_tenant_context(CUSTOMER_GUID, **settings)
 
 
+def test_the_cloud_a_lookup_found_is_the_contexts_cloud(
+    fake_msal: FakeMsal, fake_lookup: FakeLookup
+) -> None:
+    """A name found in another cloud: naming that cloud later returns the same context."""
+    home = AuthContext(Tenant(TENANT_GUID, COMMERCIAL), username=PARTNER_USER)
+    fake_lookup.cloud = US_GOV
+    auth = home.get_tenant_context(CUSTOMER, username=CUSTOMER_USER)
+    assert auth.tenant.cloud is US_GOV
+    assert home.get_tenant_context(CUSTOMER, username=CUSTOMER_USER, cloud="USGov") is auth
+    assert customer_context(home, cloud="USGov") is auth
+    with pytest.raises(ValueError, match="cloud"):
+        customer_context(home)
+
+
 def test_an_empty_username_is_refused(fake_msal: FakeMsal) -> None:
     """An empty username names no account to fall back to."""
     with pytest.raises(ValueError, match="username"):
@@ -1026,6 +1048,46 @@ def test_the_partner_error_is_logged_before_the_customer_window(
     assert logged_at_window == [True]
     assert hooked == [True]
     assert [record.levelno for record in caplog.records] == [logging.INFO]
+    assert "failed (" in caplog.text
+
+
+def test_the_partner_error_is_logged_before_a_broker_sign_in(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The line comes before the broker's window too; the caller's browser hook does not run."""
+    monkeypatch.setattr("azure_auth.auth.context._broker_installed", lambda: True)
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    refuse_the_partner(routes)
+    logged_at_window: list[bool] = []
+    hooked: list[str] = []
+
+    def sign_in(call: Call) -> Result:
+        """Note whether the line was logged by the time the broker was asked."""
+        logged_at_window.append(call.app.broker and "invalid_grant" in caplog.text)
+        return token_result("customer-token")
+
+    routes.sign_in = sign_in
+    home = AuthContext(TENANT, username=PARTNER_USER, broker=True)
+    auth = customer_context(home, before_browser_opens=lambda: hooked.append("browser"))
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert logged_at_window == [True]
+    assert hooked == []
+    assert len(caplog.records) == 1
+    assert CUSTOMER_USER in caplog.text
+
+
+def test_a_plain_context_logs_nothing_before_its_sign_in(
+    fake_msal: FakeMsal, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only the customer account's context of a customer context has the sign-in hook."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    home = partner_home()
+    home.login(client_id="app", scopes=[ARM_SCOPE])
+    assert home._before_sign_in is None
+    assert caplog.records == []
 
 
 def test_no_line_is_logged_when_the_cache_answers_the_customer(
@@ -1088,6 +1150,34 @@ def test_a_customer_in_another_cloud_never_tries_the_partner(
     assert fake_msal.calls[0].app.authority.startswith(US_GOV.authority_host.rstrip("/"))
     assert auth.username_for("app") == CUSTOMER_USER
     assert "cloud" in str(auth.partner_error_for("app"))
+
+
+def test_a_customer_in_another_cloud_is_logged_as_not_tried(
+    fake_msal: FakeMsal, routes: Routes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The partner sign-in was never tried: the line says so, and not that it failed."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    auth = customer_context(cloud="USGov")
+    auth.acquire_token([US_GOV.arm + "/.default"], client_id="app")
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert message.startswith(f"The partner sign-in to tenant {auth.tenant} was not tried (Tenant ")
+    assert message.endswith(f"cloud); signing in as {CUSTOMER_USER}")
+    assert "failed" not in message
+
+
+def test_both_sign_ins_failing_in_another_cloud_say_the_partner_was_not_tried(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The combined error says the partner sign-in was not tried, and gives the reason."""
+    routes.sign_in = lambda call: error_result("access_denied")
+    auth = customer_context(cloud="USGov")
+    with pytest.raises(AuthError) as caught:
+        auth.acquire_token([US_GOV.arm + "/.default"], client_id="app")
+    assert str(caught.value).startswith("partner: not tried (Tenant ")
+    assert "cloud); customer: access_denied" in str(caught.value)
+    assert caught.value.partner_error is not None
+    assert "failed" not in str(caught.value).partition("; customer: ")[0]
 
 
 def test_a_silent_request_before_any_choice_uses_the_partner_and_chooses_nothing(

@@ -355,17 +355,20 @@ def with_entra_answer(error: AuthError, result: Mapping[str, Any] | None) -> Aut
     return error
 
 
-def with_partner_error(error: AuthError, partner: AuthError) -> AuthError:
+def with_partner_error(error: AuthError, partner: AuthError, *, tried: bool = True) -> AuthError:
     """Attach the partner account's error to the error of the customer account tried after it.
 
     Args:
         error: The customer account's error. It keeps its class and its ``__cause__``.
-        partner: The partner account's error.
+        partner: The partner account's error, or the reason it was not tried.
+        tried: Whether the partner sign-in was tried. When not, the message says so:
+            ``partner: not tried (<reason>); customer: <why>``.
 
     Returns:
         The same error, for raising, with a message that gives both and ``partner_error`` set.
     """
-    error.args = (f"partner: {partner}; customer: {error}",)
+    why = partner if tried else f"not tried ({str(partner).rstrip('. ')})"
+    error.args = (f"partner: {why}; customer: {error}",)
     error.partner_error = partner
     return error
 
