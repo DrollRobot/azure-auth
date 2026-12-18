@@ -214,7 +214,7 @@ except AuthError as error:
 | `AuthError`, another account | Someone other than `username` signed in. |
 | `AccountSelectionRequired` | Two cached accounts match `username`. |
 | `BrokerUnavailable` | The broker failed, with `broker_fallback=False`. |
-| `CacheEncryptionUnavailable` | `cache="disk"` cannot be encrypted on this platform. On Linux: the `disk-cache` extra is not installed, or no keyring answers. |
+| `CacheEncryptionUnavailable` | `cache="disk"` cannot be encrypted on this platform. On Linux: the `disk-cache` extra is not installed, no keyring answers, or the default keyring [stores secrets unencrypted](token-cache.md#a-keyring-that-stores-secrets-unencrypted). |
 | `KeyringLocked` | Linux: the keyring is locked, and the unlock prompt was dismissed, not answered, or turned off with `keyring_unlock_prompt=False`. |
 
 After any of these, the context doesn't open the browser again by itself. See

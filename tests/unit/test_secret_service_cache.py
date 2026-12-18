@@ -4,6 +4,7 @@ On Linux the disk cache keeps its tokens in the desktop's keyring (GNOME Keyring
 through ``secretstorage``, and the cache file holds no token. These tests replace
 ``secretstorage`` with a fake of the keyring's default collection, so they run on any platform
 and never touch the real keyring, and so they can lock the keyring and answer its unlock prompt.
+GNOME Keyring's keyring files are looked for under temporary folders, never the real ones.
 The real keyring is used in ``tests/integration/test_secret_service_cache.py``.
 """
 
@@ -35,6 +36,12 @@ pytestmark = pytest.mark.unit
 
 _TOKEN = "token-that-must-stay-out-of-the-file"
 _ACCESS_TOKEN = msal.TokenCache.CredentialType.ACCESS_TOKEN
+# Where the Secret Service's "default" alias points, and the start of a real collection's path.
+_DEFAULT_ALIAS = "/org/freedesktop/secrets/aliases/default"
+_COLLECTIONS = "/org/freedesktop/secrets/collection/"
+# The first bytes of GNOME Keyring's encrypted keyring file, and a plain-text keyring file.
+_ENCRYPTED_KEYRING = b"GnomeKeyring\n\r\0\n" + b"\x00\x01binary-rest"
+_PLAIN_TEXT_KEYRING = b"[keyring]\ndisplay-name=Default keyring\nctime=0\n\n[1]\nsecret=x\n"
 
 
 class _SecretStorageError(Exception):
@@ -49,6 +56,10 @@ class _Locked(_SecretStorageError):
     """Stands in for ``secretstorage.LockedException``."""
 
 
+class _NotFound(_SecretStorageError):
+    """Stands in for ``secretstorage.ItemNotFoundException``."""
+
+
 class _Keyring:
     """The Secret Service's default collection, as ``secretstorage`` shows it.
 
@@ -60,6 +71,8 @@ class _Keyring:
         items: The stored items: their attributes, label and secret.
         locks_after_check: Lock the collection right after it reports whether it is locked,
             as when the person locks it in that moment.
+        collection_path: The object path the "default" alias resolves to, or None when the
+            service cannot resolve it.
     """
 
     def __init__(self) -> None:
@@ -69,6 +82,7 @@ class _Keyring:
         self.unlock_answer: Literal["accept", "dismiss", "ignore"] = "accept"
         self.unlock_requests = 0
         self.items: list[_Item] = []
+        self.collection_path: str | None = _COLLECTIONS + "login"
 
     def secrets(self) -> list[str]:
         """Return every stored secret, as text."""
@@ -98,8 +112,9 @@ class _Item:
 class _Collection:
     """The default collection, as ``secretstorage.Collection`` shows it."""
 
-    def __init__(self, keyring: _Keyring) -> None:
+    def __init__(self, keyring: _Keyring, collection_path: str = _DEFAULT_ALIAS) -> None:
         self._keyring = keyring
+        self.collection_path = collection_path
 
     def is_locked(self) -> bool:
         locked = self._keyring.locked
@@ -155,18 +170,75 @@ def _fake_secretstorage(keyring: _Keyring) -> types.ModuleType:
             raise _ServiceNotAvailable("Environment variable DBUS_SESSION_BUS_ADDRESS is unset")
         return _Connection()
 
+    def get_collection_by_alias(connection: _Connection, alias: str) -> _Collection:
+        # Resolves the alias through ReadAlias, as the real one does.
+        assert alias == "default"
+        if keyring.collection_path is None:
+            raise _NotFound("No collection with such alias.")
+        return _Collection(keyring, keyring.collection_path)
+
     module = types.ModuleType("secretstorage")
     module.SecretStorageException = _SecretStorageError  # type: ignore[attr-defined]
     module.SecretServiceNotAvailableException = _ServiceNotAvailable  # type: ignore[attr-defined]
     module.LockedException = _Locked  # type: ignore[attr-defined]
+    module.ItemNotFoundException = _NotFound  # type: ignore[attr-defined]
     module.dbus_init = dbus_init  # type: ignore[attr-defined]
     module.get_default_collection = lambda connection: _Collection(keyring)  # type: ignore[attr-defined]
+    module.get_collection_by_alias = get_collection_by_alias  # type: ignore[attr-defined]
     return module
 
 
+class _Folders:
+    """The folders GNOME Keyring's keyring files are looked for in, all temporary.
+
+    Attributes:
+        home: The home folder (``HOME``).
+        data_home: ``XDG_DATA_HOME``.
+    """
+
+    def __init__(self, home: Path, data_home: Path) -> None:
+        self.home = home
+        self.data_home = data_home
+
+    def keyring_file(self, name: str, content: bytes, data_home: Path | None = None) -> Path:
+        """Write a keyring file, as GNOME Keyring keeps one, and return it.
+
+        Args:
+            name: The keyring's name, the file's name without ``.keyring``.
+            content: The file's content.
+            data_home: The data folder to write it under; defaults to ``data_home``.
+
+        Returns:
+            The file.
+        """
+        folder = (data_home or self.data_home) / "keyrings"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{name}.keyring"
+        path.write_bytes(content)
+        return path
+
+
 @pytest.fixture
-def keyring(monkeypatch: pytest.MonkeyPatch) -> _Keyring:
+def folders(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> _Folders:
+    """Point ``HOME`` and ``XDG_DATA_HOME`` at temporary folders, away from the real keyrings.
+
+    Returns:
+        The folders.
+    """
+    home = tmp_path_factory.mktemp("home")
+    data_home = tmp_path_factory.mktemp("data")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))  # The home folder, when run on Windows.
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    return _Folders(home, data_home)
+
+
+@pytest.fixture
+def keyring(monkeypatch: pytest.MonkeyPatch, folders: _Folders) -> _Keyring:
     """Behave as on Linux, with a fake keyring, in a process with no disk cache open yet.
+
+    The keyring files GNOME Keyring would keep are looked for in temporary folders
+    (:func:`folders`), where there are none until a test writes one.
 
     Returns:
         The keyring the disk caches use.
@@ -405,6 +477,181 @@ def test_a_keyring_locked_while_in_use_raises_keyring_locked(
 
     with pytest.raises(KeyringLocked, match="locked while it was being used"):
         _tokens(mine)
+
+
+# ---------------------------------------------------------------------------- a plain-text keyring
+
+
+def test_a_plain_text_default_keyring_is_refused(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # GNOME Keyring keeps a keyring with no password as a plain-text file: every secret in it
+    # is on disk unencrypted.
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable) as caught:
+        build_cache("disk", tmp_path / "cache.bin")
+
+    message = str(caught.value)
+    assert "unencrypted on disk" in message
+    assert "password" in message
+    assert "Seahorse" in message
+    assert "encrypted keyring the default" in message
+    assert "cache='memory'" in message
+    assert not isinstance(caught.value, KeyringLocked)
+    assert keyring.items == []
+
+
+def test_an_encrypted_default_keyring_is_used(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+
+    assert len(keyring.secrets()) == 1
+    assert cache._persistence.is_encrypted is True
+
+
+def test_a_keyring_with_no_file_is_used(keyring: _Keyring, tmp_path: Path) -> None:
+    # KWallet, KeePassXC and other providers keep no GNOME Keyring file, and neither does
+    # GNOME Keyring's in-memory "session" collection.
+    keyring.collection_path = _COLLECTIONS + "session"
+
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+
+    assert len(keyring.secrets()) == 1
+
+
+def test_a_default_alias_that_cannot_be_resolved_is_used(keyring: _Keyring, tmp_path: Path) -> None:
+    keyring.collection_path = None
+
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+
+    assert len(keyring.secrets()) == 1
+
+
+def test_a_default_changed_to_a_plain_text_keyring_is_refused_at_the_next_use(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # The default keyring can be changed while the process runs, so each use checks again.
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    folders.keyring_file("Default_keyring", _PLAIN_TEXT_KEYRING)
+    keyring.collection_path = _COLLECTIONS + "Default_5fkeyring"
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        cache.flush()
+
+    assert keyring.items == []
+    assert cache._persistence.is_encrypted is False
+
+
+def test_the_keyring_file_is_looked_for_under_xdg_data_home(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    monkeypatch.setenv("XDG_DATA_HOME", str(elsewhere))
+    # The default folder holds an encrypted keyring of the same name, which must not be read.
+    folders.keyring_file("login", _ENCRYPTED_KEYRING, data_home=folders.home / ".local/share")
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING, data_home=elsewhere)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+
+@pytest.mark.parametrize("data_home", [None, ""], ids=["unset", "empty"])
+def test_without_xdg_data_home_the_keyring_file_is_under_the_home_folder(
+    keyring: _Keyring,
+    folders: _Folders,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    data_home: str | None,
+) -> None:
+    if data_home is None:
+        monkeypatch.delenv("XDG_DATA_HOME")
+    else:
+        monkeypatch.setenv("XDG_DATA_HOME", data_home)
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING, data_home=folders.home / ".local/share")
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+
+def test_the_old_keyring_folder_is_used_when_the_new_one_is_missing(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # GNOME Keyring keeps using ~/.gnome2/keyrings when it exists and the XDG folder does not.
+    old = folders.home / ".gnome2" / "keyrings"
+    old.mkdir(parents=True)
+    (old / "login.keyring").write_bytes(_PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+
+@pytest.mark.parametrize(
+    ("element", "name"),
+    [
+        ("login", "login"),
+        ("Default_5fkeyring", "Default_keyring"),
+        ("My_20keys", "My keys"),
+        ("a_5fb_20c_2e2", "a_b c.2"),
+        ("caf_c3_a9", "caf\u00e9"),
+        ("odd_zz_", "odd_zz_"),
+    ],
+)
+def test_the_keyring_name_is_unescaped_from_the_collection_path(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path, element: str, name: str
+) -> None:
+    # GNOME Keyring writes each byte of the name but an ASCII letter or digit as "_" and two
+    # hex digits, and reads "_" not followed by two hex digits as itself.
+    keyring.collection_path = _COLLECTIONS + element
+    folders.keyring_file(name, _PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+
+@pytest.mark.parametrize(
+    "collection_path",
+    [
+        "/org/example/wallets/login",
+        _COLLECTIONS,
+        _COLLECTIONS + "a_2fb",
+    ],
+    ids=["another-provider", "no-name", "slash-in-name"],
+)
+def test_a_collection_path_that_names_no_keyring_file_is_used(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path, collection_path: str
+) -> None:
+    # GNOME Keyring's file names hold no "/", so "a_2fb" must not be read as a/b.keyring.
+    keyring.collection_path = collection_path
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+    (folders.data_home / "keyrings" / "a").mkdir()
+    (folders.data_home / "keyrings" / "a" / "b.keyring").write_bytes(_PLAIN_TEXT_KEYRING)
+
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+
+    assert len(keyring.secrets()) == 1
+
+
+def test_a_keyring_file_that_cannot_be_read_is_refused(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    (folders.data_home / "keyrings" / "login.keyring").mkdir(parents=True)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="Cannot tell whether"):
+        build_cache("disk", tmp_path / "cache.bin")
 
 
 # ---------------------------------------------------------------------------- line breaks

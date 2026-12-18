@@ -30,6 +30,7 @@ import contextlib
 import json
 import logging
 import os
+import string
 import sys
 import threading
 import time
@@ -46,6 +47,8 @@ from msal_extensions.persistence import PersistenceDecryptionError
 from azure_auth.auth.errors import CacheEncryptionUnavailable, CacheFileEmpty, KeyringLocked
 
 if TYPE_CHECKING:
+    from types import ModuleType
+
     from secretstorage import Collection
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,12 @@ _LINUX = sys.platform.startswith("linux")
 _UNLOCK_TIMEOUT_SECONDS = 120.0
 # The Linux cache file holds only a random marker, replaced at each write. Read no more of it.
 _MARKER_BYTES = 64
+# GNOME Keyring's files, as its source keeps them. An encrypted keyring's file starts with this
+# header (pkcs11/secret-store/gkm-secret-binary.c). A keyring with no password is kept instead
+# as a plain-text GLib key file, starting "[keyring]", with every secret in it unencrypted.
+_ENCRYPTED_KEYRING_HEADER = b"GnomeKeyring\n\r\0\n"
+# A collection's object path is this, then its escaped name (daemon/dbus/gkd-secret-util.c).
+_COLLECTION_PATH_PREFIX = "/org/freedesktop/secrets/collection/"
 
 # The disk caches this process has opened, by the file's full path, so every context naming
 # a file shares one copy of it in memory.
@@ -121,6 +130,15 @@ class _SecretServicePersistence:
     daemon restarted while the process runs is found again. Each call also checks that the
     keyring is unlocked: it can be locked while the process runs.
 
+    Not every keyring encrypts. GNOME Keyring keeps a keyring with no password as a plain-text
+    file, and the default keyring can be one. Each call, before anything else, finds the
+    default keyring's file and refuses one in plain text (:func:`_plain_text_keyring_file`):
+    the default can be changed while the process runs. A keyring with no file of GNOME
+    Keyring's, such as one of KWallet or KeePassXC, or GNOME Keyring's in-memory ``session``
+    collection, is used as before. One case is not caught: an encrypted GNOME keyring whose
+    password is empty has the encrypted file's header, and telling it apart would mean trying
+    to decrypt the file. Its secrets are encrypted with a key anyone can derive.
+
     The serialized cache is saved as one line of compact JSON. MSAL writes it indented over
     many lines, and GNOME Keyring's plain-text format writes a secret without escaping its line
     breaks, so a multi-line secret leaves the whole file unreadable to it. Items an older
@@ -131,8 +149,6 @@ class _SecretServicePersistence:
             False raises :class:`KeyringLocked` at once.
     """
 
-    is_encrypted = True
-
     def __init__(self, location: str, unlock_prompt: bool) -> None:
         """Find the keyring, unlocking it if it is locked.
 
@@ -141,17 +157,30 @@ class _SecretServicePersistence:
             unlock_prompt: What to do when the keyring is locked (:attr:`unlock_prompt`).
 
         Raises:
-            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, or no Secret
-                Service answers on the session bus.
+            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, no Secret
+                Service answers on the session bus, or the default keyring keeps its secrets
+                in plain text.
             KeyringLocked: If the keyring is locked and stays locked.
         """
         self._location = location
         self.unlock_prompt = unlock_prompt
         self._attributes = {"application": _APP_NAME, "cache_file": location}
         self._label = f"azure-auth token cache ({location})"
+        # What the last check of the default keyring found (is_encrypted).
+        self._encrypted = False
         # Fail here, when the cache is opened, rather than at the first token.
         with self._collection():
             pass
+
+    @property
+    def is_encrypted(self) -> bool:
+        """Whether the default keyring, at the last check, was not found storing plain text.
+
+        True once the cache is opened, which refuses a plain-text keyring; False after a later
+        call found the default changed to one, and refused it. An encrypted GNOME keyring with
+        an empty password counts as encrypted (see the class's description).
+        """
+        return self._encrypted
 
     def get_location(self) -> str:
         """Return the cache file's full path."""
@@ -187,7 +216,8 @@ class _SecretServicePersistence:
             content: The serialized cache, MSAL's JSON.
 
         Raises:
-            CacheEncryptionUnavailable: If the keyring cannot be reached.
+            CacheEncryptionUnavailable: If the keyring cannot be reached, or the default
+                keyring keeps its secrets in plain text.
             KeyringLocked: If the keyring is locked and stays locked.
         """
         line = json.dumps(json.loads(content), separators=(",", ":"))
@@ -212,14 +242,14 @@ class _SecretServicePersistence:
 
     @contextlib.contextmanager
     def _collection(self) -> Iterator[Collection]:
-        """Connect to the keyring's default collection, unlocked, for one call.
+        """Connect to the keyring's default collection, encrypting and unlocked, for one call.
 
         Yields:
             The default collection, usually the login keyring.
 
         Raises:
-            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, or the keyring
-                cannot be reached.
+            CacheEncryptionUnavailable: If ``secretstorage`` is not installed, the keyring
+                cannot be reached, or the default keyring keeps its secrets in plain text.
             KeyringLocked: If the keyring is locked and stays locked.
         """
         try:
@@ -233,6 +263,8 @@ class _SecretServicePersistence:
         try:
             with contextlib.closing(secretstorage.dbus_init()) as connection:
                 collection = secretstorage.get_default_collection(connection)
+                # Before the unlock prompt: a keyring that would be refused is not unlocked.
+                self._refuse_plain_text(secretstorage, connection)
                 if collection.is_locked():
                     self._unlock(collection)
                 yield collection
@@ -247,6 +279,30 @@ class _SecretServicePersistence:
                 f"Cannot use the keyring for the token cache {self._location}: {exc}. "
                 "Use cache='memory' instead."
             ) from exc
+
+    def _refuse_plain_text(self, secretstorage: ModuleType, connection: Any) -> None:
+        """Raise if the default keyring is a GNOME keyring kept in plain text on disk.
+
+        Sets :attr:`is_encrypted` to what it finds.
+
+        Args:
+            secretstorage: The ``secretstorage`` module.
+            connection: The open session bus connection.
+
+        Raises:
+            CacheEncryptionUnavailable: If the default keyring's file is in plain text, or
+                cannot be read to tell.
+        """
+        self._encrypted = False
+        file = _plain_text_keyring_file(secretstorage, connection)
+        if file is not None:
+            raise CacheEncryptionUnavailable(
+                f"The default keyring stores secrets unencrypted on disk ({file}), so the "
+                f"token cache {self._location} is not kept there. Give the keyring a password, "
+                "for example in Passwords and Keys (Seahorse), or make an encrypted keyring "
+                "the default. Or use cache='memory' instead."
+            )
+        self._encrypted = True
 
     def _unlock(self, collection: Collection) -> None:
         """Unlock the locked keyring through the desktop's prompt, if allowed to.
@@ -276,6 +332,106 @@ class _SecretServicePersistence:
                 f"The keyring's unlock prompt was dismissed, so the token cache "
                 f"{self._location} cannot be used."
             )
+
+
+def _plain_text_keyring_file(secretstorage: ModuleType, connection: Any) -> Path | None:
+    """Return the default keyring's file if GNOME Keyring keeps it in plain text.
+
+    The Secret Service's ``default`` alias is resolved to the collection's own object path
+    (``ReadAlias``), whose last element is GNOME Keyring's escaped name for the keyring
+    (:func:`_gnome_keyring_name`). The keyring's file is that name with ``.keyring``, in
+    GNOME Keyring's folder (:func:`_gnome_keyrings_folder`). A file starting with the
+    encrypted file's header is encrypted; any other file is plain text.
+
+    No file at all is not GNOME Keyring's way of keeping it on disk: another provider, such as
+    KWallet or KeePassXC, or GNOME Keyring's in-memory ``session`` collection. Those are not
+    refused. The folder is found from this process's environment, which is the daemon's
+    unless one of them was started with another ``HOME`` or ``XDG_DATA_HOME``.
+
+    Args:
+        secretstorage: The ``secretstorage`` module.
+        connection: The open session bus connection.
+
+    Returns:
+        The plain-text file, or None when the default keyring is encrypted or has no file.
+
+    Raises:
+        CacheEncryptionUnavailable: If the file is there but cannot be read.
+        secretstorage.SecretStorageException: If the Secret Service fails to answer.
+    """
+    try:
+        collection = secretstorage.get_collection_by_alias(connection, "default")
+    except secretstorage.ItemNotFoundException:
+        return None  # The alias names no collection of its own: nothing to look for.
+    name = _gnome_keyring_name(collection.collection_path)
+    if name is None:
+        return None
+    file = _gnome_keyrings_folder() / f"{name}.keyring"
+    try:
+        with open(file, "rb") as stream:
+            header = stream.read(len(_ENCRYPTED_KEYRING_HEADER))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise CacheEncryptionUnavailable(
+            f"Cannot tell whether the default keyring stores secrets encrypted: its file "
+            f"{file} cannot be read ({exc}). Use cache='memory' instead."
+        ) from exc
+    return None if header == _ENCRYPTED_KEYRING_HEADER else file
+
+
+def _gnome_keyring_name(collection_path: str) -> str | None:
+    """Return GNOME Keyring's name for a keyring, from the collection's object path.
+
+    GNOME Keyring writes the name into the path with each byte that is not an ASCII letter or
+    digit as ``_`` and two lowercase hex digits, so ``Default_5fkeyring`` is
+    ``Default_keyring``. Reading it back, ``_`` followed by two hex digits is that byte, and
+    any other character is itself (``gkd_secret_util_build_path`` and
+    ``decode_object_identifier`` in its ``daemon/dbus/gkd-secret-util.c``).
+
+    Args:
+        collection_path: The collection's object path.
+
+    Returns:
+        The name, or None when the path is not a collection's or the name could not be a file
+        name.
+    """
+    if not collection_path.startswith(_COLLECTION_PATH_PREFIX):
+        return None
+    escaped = collection_path[len(_COLLECTION_PATH_PREFIX) :]
+    name = bytearray()
+    index = 0
+    while index < len(escaped):
+        digits = escaped[index + 1 : index + 3]
+        if escaped[index] == "_" and len(digits) == 2 and set(digits) <= set(string.hexdigits):
+            name.append(int(digits, 16))
+            index += 3
+        else:
+            name += escaped[index].encode("utf-8")
+            index += 1
+    if not name or b"/" in name or b"\0" in name:
+        return None
+    return os.fsdecode(bytes(name))
+
+
+def _gnome_keyrings_folder() -> Path:
+    """Return the folder GNOME Keyring keeps its keyring files in.
+
+    ``$XDG_DATA_HOME/keyrings``, with ``~/.local/share`` for an unset or empty
+    ``XDG_DATA_HOME``, as GLib's ``g_get_user_data_dir`` gives. GNOME Keyring keeps using the
+    old ``~/.gnome2/keyrings`` when that folder is there and the new one is not
+    (``gkm_util_locate_keyrings_directory`` in its ``pkcs11/gkm/gkm-util.c``).
+
+    Returns:
+        The folder, which need not exist.
+    """
+    home = Path(os.path.expanduser("~"))
+    data_home = os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")
+    folder = Path(data_home) / "keyrings"
+    old = home / ".gnome2" / "keyrings"
+    if not folder.is_dir() and old.is_dir():
+        return old
+    return folder
 
 
 def _while_in_use(action: Callable[[], None]) -> None:
