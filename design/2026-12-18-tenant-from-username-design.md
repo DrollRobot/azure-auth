@@ -39,6 +39,12 @@ Measured 2026-12-18 against the commercial, US government and China sign-in host
 - Every host answered for every username. Each reply named the account's correct cloud in
   `cloud_instance_name`, also when the host was not in the account's cloud. The China host
   answered `"NameSpaceType": "Unknown"` for a US government account (`army.mil`).
+- Only the host of the account's own cloud resolves the domain and sets `ConsumerDomain`. A
+  host outside it answers `"NameSpaceType": "CloudFederated"`, with the username's domain as
+  typed and no `ConsumerDomain`: the US government host gave `foo.microsoft.com` and
+  `gmail.com` (found by the live tests while building). So the user lookup takes the first
+  reply that is not `CloudFederated`, and a `CloudFederated` reply only when no host in the
+  account's cloud was asked.
 - `DomainName` is a domain that the account's tenant has verified. For a normal UPN it is the
   text after the `@`. For an unverified subdomain it is the verified parent:
   `nobody@foo.microsoft.com` gave `microsoft.com`. A tenant lookup of `foo.microsoft.com`
@@ -104,8 +110,9 @@ given, the constructor:
 1. Sends the user lookup for `username` to the same sign-in hosts the tenant lookup asks
    (`_lookup_clouds` in `tenant.py`: `lookup_clouds`, else commercial and US government), at
    the same time.
-2. Takes the first **complete** reply: `NameSpaceType` is not `Unknown` and `DomainName` is
-   present. It does not wait for the other hosts.
+2. Takes the first **complete** reply: `NameSpaceType` is not `Unknown` or `CloudFederated`,
+   and `DomainName` is present. It does not wait for the other hosts. When every host that
+   named a domain answered `CloudFederated`, it takes that domain.
 3. If the reply has `"ConsumerDomain": true`, uses
    `Tenant("9188040d-6c67-4c5b-b112-36a304b66dad", COMMERCIAL)` and makes no tenant lookup.
 4. Otherwise passes `DomainName` to the existing tenant lookup, exactly as if the consumer had
