@@ -1224,54 +1224,88 @@ class AuthContext:
             NetworkError: If Entra ID could not be reached.
         """
         key = (client_id, reauthenticate)
-        with self._guard:
-            if self._sign_ins.get(client_id, 0) > seen:
-                return
-            running = self._signing_in.get(key)
-            if running is None:
-                future: Future[None] = Future()
-                self._signing_in[key] = future
-        if running is not None:
-            try:
-                running.result()
-            except Exception:
-                raise
-            except BaseException as exc:
-                # The interruption belongs to the thread that opened the window.
-                raise AuthError(
-                    f"The partner sign-in was interrupted ({type(exc).__name__})"
-                ) from exc
-            return
+        future: Future[None] | None = None
+        signed_in = False
+        error: BaseException | None = None
+        # Registering the sign-in and running it share one try, so the entry is removed and
+        # its future resolved however it ends, even when KeyboardInterrupt lands in between.
         try:
+            with self._guard:
+                if self._sign_ins.get(client_id, 0) > seen:
+                    return
+                running = self._signing_in.get(key)
+                # A finished future left behind is not a sign-in running now.
+                if running is None or running.done():
+                    future = Future()
+                    self._signing_in[key] = future
+            if running is not None and future is None:
+                self._wait_for_partner_sign_in(running)
+                return
             self.login(
                 client_id=client_id,
                 scopes=[f"{resource}/.default"],
                 reauthenticate=reauthenticate,
             )
+            signed_in = True
         except BaseException as exc:
-            self._end_partner_sign_in(key, future, exc)
+            error = exc
             raise
-        self._end_partner_sign_in(key, future, None)
+        finally:
+            if future is not None:
+                self._end_partner_sign_in(key, future, signed_in=signed_in, error=error)
+
+    @staticmethod
+    def _wait_for_partner_sign_in(running: Future[None]) -> None:
+        """Wait for a partner sign-in another request is running, and take its outcome.
+
+        Args:
+            running: The future of the running sign-in.
+
+        Raises:
+            AuthError: The sign-in's own error, or one caused by the non-``Exception``, such
+                as ``KeyboardInterrupt``, that interrupted it.
+            NetworkError: If the sign-in could not reach Entra ID.
+        """
+        try:
+            running.result()
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                raise  # The sign-in's own error, the same one its opener raised.
+            # The interruption itself belongs to the thread that opened the window.
+            raise AuthError(f"The partner sign-in was interrupted ({type(exc).__name__})") from exc
 
     def _end_partner_sign_in(
-        self, key: tuple[str, bool], future: Future[None], error: BaseException | None
+        self,
+        key: tuple[str, bool],
+        future: Future[None],
+        *,
+        signed_in: bool,
+        error: BaseException | None,
     ) -> None:
         """Remove a finished partner sign-in, then give its outcome to the requests waiting.
 
         The entry goes first, so a request that comes after a failure opens a new window
-        instead of taking the failure.
+        instead of taking the failure. The future is resolved even if removing the entry is
+        interrupted, so no request waits for it forever.
 
         Args:
             key: The sign-in's client id and ``reauthenticate``.
             future: The future the waiting requests wait on.
-            error: The error the sign-in raised, or ``None`` when it succeeded.
+            signed_in: Whether :meth:`login` returned.
+            error: What the sign-in raised, or ``None`` when it succeeded or was interrupted
+                before its error could be kept.
         """
-        with self._guard:
-            del self._signing_in[key]
-        if error is None:
-            future.set_result(None)
-        else:
-            future.set_exception(error)
+        try:
+            with self._guard:
+                if self._signing_in.get(key) is future:
+                    del self._signing_in[key]
+        finally:
+            if signed_in:
+                future.set_result(None)
+            else:
+                future.set_exception(
+                    error if error is not None else AuthError("The partner sign-in was interrupted")
+                )
 
     def _app(self, client_id: str, *, use_broker: bool = False) -> Any:
         """Return the memoised MSAL application for a client id.

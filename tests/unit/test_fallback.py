@@ -289,3 +289,14 @@ def test_an_interrupted_sign_in_does_not_leave_waiters_waiting(
     fake_msal.interactive = lambda call: token_result("partner")
     home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
     assert fake_msal.methods().count("interactive") == 2
+
+
+def test_a_finished_sign_in_left_behind_is_not_waited_for(fake_msal: FakeMsal) -> None:
+    """A finished sign-in still registered, as an interruption can leave it, opens a new window."""
+    home = user_context()
+    left: Future[None] = Future()
+    left.set_exception(AuthError("old failure"))
+    home._signing_in[("app", False)] = left
+    home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
+    assert fake_msal.methods().count("interactive") == 1
+    assert home._signing_in == {}
