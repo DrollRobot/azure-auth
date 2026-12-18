@@ -4,6 +4,19 @@ AGENTS: Any time there is confusion over what a term means, add it here.
 
 ## Language
 
+### Finding a tenant and signing in
+
+**Tenant lookup**:
+An unauthenticated request to a cloud's sign-in host for a tenant's OpenID Connect
+configuration, by GUID or domain name. It gives the tenant's GUID and cloud. It opens no
+window, so the package sends it to several clouds at the same time.
+_Avoid_: sign-in request, discovery
+
+**Interactive sign-in**:
+A sign-in where the person enters their credentials, in a browser window or a broker prompt.
+It goes to one cloud's sign-in host.
+_Avoid_: sign-in request, login
+
 ### Signing in to a customer tenant
 
 **Customer context**:
