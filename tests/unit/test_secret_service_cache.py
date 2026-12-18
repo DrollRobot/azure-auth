@@ -9,6 +9,7 @@ The real keyring is used in ``tests/integration/test_secret_service_cache.py``.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import types
@@ -404,6 +405,59 @@ def test_a_keyring_locked_while_in_use_raises_keyring_locked(
 
     with pytest.raises(KeyringLocked, match="locked while it was being used"):
         _tokens(mine)
+
+
+# ---------------------------------------------------------------------------- line breaks
+
+
+def test_the_saved_secret_is_one_line_of_json(keyring: _Keyring, tmp_path: Path) -> None:
+    # GNOME Keyring's plain-text format writes the secret unescaped, so a line break in it
+    # makes the whole keyring unreadable.
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+
+    cache.flush()
+
+    (secret,) = keyring.secrets()
+    assert "\n" not in secret
+    assert "\r" not in secret
+    assert json.loads(secret) == json.loads(cache.serialize())
+
+
+def test_a_multi_line_item_from_an_older_version_still_loads(
+    keyring: _Keyring, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cache.bin"
+    cache = build_cache("disk", path)
+    cache.add(_entry())
+    cache.flush()
+    # Older versions saved MSAL's own serialization: indented JSON over many lines.
+    keyring.items[0].secret = cache.serialize().encode("utf-8")
+    assert b"\n" in keyring.items[0].secret
+
+    _new_process(monkeypatch)
+
+    assert _tokens(build_cache("disk", path)) == [_TOKEN]
+
+
+@pytest.mark.regression
+def test_a_cache_whose_json_has_line_breaks_is_saved_as_one_line(
+    keyring: _Keyring, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A multi-line secret broke a plain-text GNOME keyring: at the daemon's next start it
+    # refused the whole file and made a new, empty default keyring.
+    path = tmp_path / "cache.bin"
+    cache = build_cache("disk", path)
+    cache.add(_entry("first\nline\r\nbreaks"))
+    cache.add(_entry("second", scope="Other.Read"))
+    assert "\n" in cache.serialize()
+
+    cache.flush()
+
+    (secret,) = keyring.secrets()
+    assert secret.splitlines() == [secret]
+    _new_process(monkeypatch)
+    assert _tokens(build_cache("disk", path)) == ["first\nline\r\nbreaks", "second"]
 
 
 # ---------------------------------------------------------------------------- one setting per file

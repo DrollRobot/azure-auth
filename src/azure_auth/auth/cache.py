@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import json
 import logging
 import os
 import sys
@@ -120,6 +121,11 @@ class _SecretServicePersistence:
     daemon restarted while the process runs is found again. Each call also checks that the
     keyring is unlocked: it can be locked while the process runs.
 
+    The serialized cache is saved as one line of compact JSON. MSAL writes it indented over
+    many lines, and GNOME Keyring's plain-text format writes a secret without escaping its line
+    breaks, so a multi-line secret leaves the whole file unreadable to it. Items an older
+    version saved over many lines are still read: MSAL reads either.
+
     Attributes:
         unlock_prompt: When the keyring is locked, True shows the desktop's unlock prompt, and
             False raises :class:`KeyringLocked` at once.
@@ -172,16 +178,22 @@ class _SecretServicePersistence:
     def save(self, content: str) -> None:
         """Write the serialized cache to the keyring, then a new marker to the cache file.
 
+        The cache is written as one line of compact JSON, whatever ``content``'s layout: a
+        line break in a secret makes a plain-text GNOME keyring unreadable. ``json.dumps``
+        escapes every control character and, with its default ``ensure_ascii``, every
+        character outside ASCII, so the line holds printable ASCII only.
+
         Args:
-            content: The serialized cache.
+            content: The serialized cache, MSAL's JSON.
 
         Raises:
             CacheEncryptionUnavailable: If the keyring cannot be reached.
             KeyringLocked: If the keyring is locked and stays locked.
         """
+        line = json.dumps(json.loads(content), separators=(",", ":"))
         with self._collection() as collection:
             collection.create_item(
-                self._label, self._attributes, content.encode("utf-8"), replace=True
+                self._label, self._attributes, line.encode("utf-8"), replace=True
             )
         temp = self._location + _TEMP_SUFFIX
         Path(temp).write_text(uuid.uuid4().hex, encoding="ascii")
