@@ -51,7 +51,8 @@ it internally. Measured 2026-12-18:
 
 The user lookup asks the same sign-in hosts as the tenant lookup, at the same time, and takes
 the first reply from the account's own cloud, without waiting for the other hosts. When none
-of the hosts asked is in the account's cloud, it takes a ``CloudFederated`` reply's domain.
+of the hosts asked is in the account's cloud, and every host answered, it takes a
+``CloudFederated`` reply's domain.
 """
 
 from __future__ import annotations
@@ -458,8 +459,9 @@ def look_up_user_realm(
     Sends ``/common/userrealm/<username>`` to the sign-in hosts the tenant lookup would ask
     (:meth:`Tenant.lookup` with the same ``cloud`` and ``clouds``), all at once, and returns the
     first reply from the host of the account's own cloud. It does not wait for the other hosts.
-    When no host asked is in the account's cloud, it returns the domain as a host outside that
-    cloud gives it (``CloudFederated``): the username's domain as typed, never personal. A host
+    When every host answered and none is in the account's cloud, it returns the domain as a
+    host outside that cloud gives it (``CloudFederated``): the username's domain as typed, never
+    personal. When a host failed, that host may be the account's, so it raises instead. A host
     that cannot be reached is skipped with a warning (logger ``azure_auth.auth.tenant``) that
     names the username's domain, not the username.
 
@@ -522,7 +524,9 @@ def look_up_user_realm(
             other_cloud = other_cloud or reply
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    if other_cloud is not None:
+    # Every host answers for every username, so the reply from another cloud stands in only
+    # when every host answered: none of them is the account's. A host that failed may be.
+    if other_cloud is not None and not unreached and not unexpected:
         return _realm(other_cloud)
     where = _describe(asked)
     if unexpected:

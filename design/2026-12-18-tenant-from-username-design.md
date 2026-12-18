@@ -111,8 +111,10 @@ given, the constructor:
    (`_lookup_clouds` in `tenant.py`: `lookup_clouds`, else commercial and US government), at
    the same time.
 2. Takes the first **complete** reply: `NameSpaceType` is not `Unknown` or `CloudFederated`,
-   and `DomainName` is present. It does not wait for the other hosts. When every host that
-   named a domain answered `CloudFederated`, it takes that domain.
+   and `DomainName` is present. It does not wait for the other hosts. When every host
+   answered and each reply that names a domain is `CloudFederated`, it takes that domain. When
+   a host could not be reached or answered something unexpected, that host may be the
+   account's, so the lookup raises `NetworkError` or `AuthError` instead.
 3. If the reply has `"ConsumerDomain": true`, uses
    `Tenant("9188040d-6c67-4c5b-b112-36a304b66dad", COMMERCIAL)` and makes no tenant lookup.
 4. Otherwise passes `DomainName` to the existing tenant lookup, exactly as if the consumer had

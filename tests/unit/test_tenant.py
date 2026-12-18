@@ -724,3 +724,20 @@ def test_with_only_replies_from_another_cloud_their_domain_is_used() -> None:
     recorder = realm_by_host({COM: reply, US: reply})
     realm = look_up_user_realm("admin@contoso.cn", transport=recorder.transport)
     assert realm == UserRealm(domain="contoso.cn", consumer=False)
+
+
+@pytest.mark.parametrize(
+    ("own_host", "error"),
+    [(SILENT, NetworkError), (httpx2.Response(500, text="boom"), AuthError)],
+    ids=["unreached", "unexpected"],
+)
+def test_a_reply_from_another_cloud_does_not_stand_in_for_a_failed_own_cloud(
+    own_host: Any, error: type[Exception]
+) -> None:
+    # Every host answers CloudFederated for an account outside its cloud, so this reply does
+    # not mean the account's cloud was not asked: its host may have failed.
+    recorder = realm_by_host(
+        {COM: own_host, US: {**OTHER_CLOUD, "DomainName": "gmail.com"}}, oidc=COMMERCIAL_OIDC
+    )
+    with pytest.raises(error, match="tenant="):
+        Tenant.lookup_user("someone@gmail.com", transport=recorder.transport)
