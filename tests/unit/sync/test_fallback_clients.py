@@ -9,6 +9,7 @@ first token, and keeps the account for its life.
 
 from __future__ import annotations
 
+import importlib
 import logging
 from collections.abc import Callable
 
@@ -19,7 +20,7 @@ import requests
 from azure_auth import AuthContext
 from azure_auth._sync import ArmClient, ExchangeClient, GraphClient
 from azure_auth._sync.invoke_command import SYSTEM_MAILBOX
-from azure_auth.auth.errors import AuthError, ConsentRequired
+from azure_auth.auth.errors import AuthError, ConsentRequired, InteractionRequired
 from azure_auth.clouds import US_GOV
 from azure_auth.constants import GRAPH_APP_ID
 from azure_auth.errors import NetworkError
@@ -764,3 +765,338 @@ def test_granted_scopes_raises_the_partners_refusal_without_a_fallback(
     assert interactive_calls(fake_msal) == []
     assert CUSTOMER_USER not in accounts_used(fake_msal)
     assert auth.username_for(graph) is None
+
+
+# ---------------------------------------------------------------------- login_all()
+
+ARM_SCOPE = "https://management.azure.com/.default"
+
+
+def fresh_logins(fake_msal: FakeMsal) -> list[bool]:
+    """List the ``force_refresh`` of each silent request, as a fresh login makes them.
+
+    Args:
+        fake_msal: The fake ``msal`` module.
+
+    Returns:
+        ``force_refresh`` of each silent request, in order.
+    """
+    return [call.kwargs["force_refresh"] for call in fake_msal.calls if call.method == "silent"]
+
+
+def test_login_all_keeps_every_client_on_the_partner_when_all_succeed(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """Each client gets a new token through the partner; then every client uses the partner."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    graph, exchange, other_client = GraphClient(auth), ExchangeClient(auth), ArmClient(auth)
+
+    auth.login_all(graph, exchange)
+
+    # A cached token, then a new one from Entra, for each client: login(fresh=True).
+    assert fresh_logins(fake_msal) == [False, True, False, True]
+    assert accounts_used(fake_msal) == [PARTNER_USER] * 4
+    assert {auth.username_for(c) for c in (graph, exchange, other_client)} == {PARTNER_USER}
+    assert auth.partner_error_for(graph) is None
+    assert interactive_calls(fake_msal) == []
+
+
+def test_one_refusal_moves_every_client_to_the_customer_account(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """Graph works through the partner and Exchange does not: both sign in as the customer."""
+    routes.partner_here = lambda call: (
+        token_result("partner-token") if for_graph(call) else refusal(50020)
+    )
+    routes.partner_home = lambda call: token_result("home-token")
+    routes.customer = lambda call: token_result("customer-token")
+    graph, exchange, other_client = GraphClient(auth), ExchangeClient(auth), ArmClient(auth)
+
+    auth.login_all(graph, exchange)
+
+    assert {auth.username_for(c) for c in (graph, exchange, other_client)} == {CUSTOMER_USER}
+    partner_error = auth.partner_error_for(exchange)
+    assert partner_error is not None
+    assert partner_error.error_codes == {50020}
+    assert auth.partner_error_for(graph) is auth.partner_error_for(exchange)
+    assert auth.partner_error_for(other_client) is partner_error
+    # The customer pass gets each client a new token too.
+    assert accounts_used(fake_msal)[-4:] == [CUSTOMER_USER] * 4
+    assert fresh_logins(fake_msal)[-4:] == [False, True, False, True]
+
+
+def test_login_all_shows_the_consent_screen_to_the_client_that_lacked_consent(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The client whose partner failure was missing consent gets the consent screen; no other."""
+    routes.partner_here = lambda call: (
+        token_result("partner-token") if for_graph(call) else refusal(65001)
+    )
+    routes.customer = lambda call: token_result("customer-token")
+    graph, arm = GraphClient(auth), ArmClient(auth)
+
+    auth.login_all(graph, arm)
+
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent")]
+    (window,) = [call for call in fake_msal.calls if call.kwargs.get("prompt") == "consent"]
+    assert window.scopes == [ARM_SCOPE]
+    assert isinstance(auth.partner_error_for(graph), ConsentRequired)
+    assert auth.username_for(graph) == auth.username_for(arm) == CUSTOMER_USER
+
+
+def test_after_login_all_requests_on_the_context_use_the_same_account(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """A request on the context itself, for a client id no client has, uses the account too."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth.login_all(ArmClient(auth))
+    calls = len(fake_msal.calls)
+
+    token = auth.acquire_token([ARM_SCOPE], client_id="app")
+
+    assert token.token == "customer-token"
+    assert accounts_used(fake_msal)[calls:] == [CUSTOMER_USER]
+    assert auth.username_for("app") == CUSTOMER_USER
+
+
+def test_a_refusal_after_login_all_is_raised_and_does_not_switch_accounts(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """Every client uses the partner; a later refusal is raised, not answered by the customer."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    routes.partner_home = lambda call: token_result("home-token")
+    auth.login_all(ArmClient(auth))
+    refuse_the_partner(routes)
+
+    with pytest.raises(AuthError):
+        GraphClient(auth, transport=answered().transport).get("/organization")
+
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+
+
+def test_login_all_after_a_choice_is_refused(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """An account chosen for one client could otherwise be switched under it."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    arm = ArmClient(auth)
+    arm.login()
+    calls = len(fake_msal.calls)
+
+    with pytest.raises(ValueError, match="already"):
+        auth.login_all(GraphClient(auth))
+
+    assert len(fake_msal.calls) == calls
+    assert auth.username_for(arm) == PARTNER_USER
+
+
+def test_login_all_with_a_client_of_another_context_is_refused(
+    auth: AuthContext, fake_msal: FakeMsal
+) -> None:
+    """Every client passed in must use the context the call is made on."""
+    other = auth.home.get_tenant_context(CUSTOMER_GUID, username="other@fabrikam.com")
+
+    with pytest.raises(ValueError, match="another context"):
+        auth.login_all(ArmClient(auth), GraphClient(other))
+
+    assert fake_msal.calls == []
+
+
+def test_login_all_with_a_client_of_the_other_kind_is_refused(
+    auth: AuthContext, fake_msal: FakeMsal
+) -> None:
+    """The blocking call takes blocking clients, and the async call async ones."""
+    kinds = [
+        importlib.import_module(package).ArmClient
+        for package in ("azure_auth.clients", "azure_auth._sync")
+    ]
+    other_kind = next(kind for kind in kinds if kind is not ArmClient)
+
+    with pytest.raises(TypeError, match="login_all"):
+        auth.login_all(ArmClient(auth), other_kind(auth))
+
+    assert fake_msal.calls == []
+
+
+def test_a_failure_partway_leaves_no_account_chosen(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """Graph's customer sign-in succeeds and Exchange's fails: nothing is chosen; try again."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token") if for_graph(call) else None
+    routes.sign_in = lambda call: error_result("access_denied")
+    graph, exchange = GraphClient(auth), ExchangeClient(auth)
+
+    with pytest.raises(AuthError) as caught:
+        auth.login_all(graph, exchange)
+
+    assert caught.value.partner_error is not None
+    assert caught.value.partner_error.error_codes == {50020}
+    assert "; customer: access_denied" in str(caught.value)
+    assert auth.username_for(graph) is None
+    assert auth.username_for(exchange) is None
+
+    routes.sign_in = lambda call: token_result("signed-in")
+    auth.login_all(graph, exchange)
+
+    assert auth.username_for(graph) == auth.username_for(exchange) == CUSTOMER_USER
+
+
+def test_login_all_raises_a_network_error_without_a_fallback(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """A failure that says nothing about GDAP is raised, and no account is chosen."""
+
+    def unreachable(call: Call) -> Result:
+        """Stand in for a request to Entra that found no network."""
+        raise requests.ConnectionError("no route to host")
+
+    routes.partner_here = unreachable
+    arm = ArmClient(auth)
+
+    with pytest.raises(NetworkError):
+        auth.login_all(arm)
+
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for(arm) is None
+
+
+def test_login_all_raises_a_grant_still_taking_effect(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The partner added the scope and no token carries it yet: no fallback, nothing chosen."""
+    tenant = CustomerGraph()
+    routes.partner_here = partner_graph(tenant, "User.Read", GRANT_SCOPE, honours_grant=False)
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    with pytest.raises(ConsentRequired, match="wait_for_grant=False"):
+        auth.login_all(graph)
+
+    assert len(tenant.patches) == 1
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for(graph) is None
+
+
+def test_login_all_in_another_cloud_signs_every_client_in_as_the_customer(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner sign-in works only in its own cloud: the customer account signs in there."""
+    routes.customer = lambda call: token_result("customer-token")
+    home = AuthContext(PARTNER_TENANT, username=PARTNER_USER)
+    auth = home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, cloud="USGov")
+    arm = ArmClient(auth, client_id="app")
+    with pytest.raises(AuthError, match="cloud"):  # a silent call never falls back
+        auth.login_all(arm, silent=True)
+    assert fake_msal.calls == []
+
+    auth.login_all(arm)
+
+    assert set(accounts_used(fake_msal)) == {CUSTOMER_USER}
+    assert auth.username_for(arm) == CUSTOMER_USER
+    assert "cloud" in str(auth.partner_error_for(arm))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [lambda call: None, lambda call: refusal(50020)],
+    ids=["no-sign-in", "refused"],
+)
+def test_silent_login_all_opens_no_window_and_never_falls_back(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal, answer: Script
+) -> None:
+    """Without a usable partner sign-in, the partner's error is raised: nobody signs in."""
+    routes.partner_here = answer
+    routes.partner_home = lambda call: token_result("home-token")
+    routes.customer = lambda call: token_result("customer-token")
+    arm = ArmClient(auth)
+
+    with pytest.raises(InteractionRequired):
+        auth.login_all(arm, silent=True)
+
+    assert interactive_calls(fake_msal) == []
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for(arm) is None
+
+
+def test_silent_login_all_keeps_every_client_on_the_partner_when_all_succeed(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """A partner sign-in that works without a window serves every client, as without silent."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    graph, arm = GraphClient(auth), ArmClient(auth)
+
+    auth.login_all(graph, arm, silent=True)
+
+    assert fresh_logins(fake_msal) == [False, True, False, True]
+    assert auth.username_for(graph) == auth.username_for(arm) == PARTNER_USER
+
+
+@pytest.mark.parametrize(
+    ("home", "sentence"),
+    [
+        (lambda call: token_result("home-token"), "still works; the customer tenant refused it."),
+        (lambda call: refusal(50173), "no longer works: "),
+    ],
+    ids=["still-works", "no-longer-works"],
+)
+def test_silent_login_all_says_whether_the_saved_sign_in_still_works(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal, home: Script, sentence: str
+) -> None:
+    """The silent request to the partner tenant is made, and its answer is in the message."""
+    routes.partner_here = lambda call: refusal(50173)
+    routes.partner_home = home
+
+    with pytest.raises(InteractionRequired) as caught:
+        auth.login_all(ArmClient(auth), silent=True)
+
+    assert sentence in str(caught.value)
+    assert interactive_calls(fake_msal) == []
+
+
+def test_silent_login_all_then_login_all_falls_back(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The caller calls again without silent where windows may open: the partner is tried again."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    arm = ArmClient(auth)
+    with pytest.raises(InteractionRequired):
+        auth.login_all(arm, silent=True)
+    calls = len(fake_msal.calls)
+
+    auth.login_all(arm)
+
+    assert accounts_used(fake_msal)[calls] == PARTNER_USER
+    assert auth.username_for(arm) == CUSTOMER_USER
+    partner_error = auth.partner_error_for(arm)
+    assert partner_error is not None
+    assert partner_error.error_codes == {50020}
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["default", "silent"])
+def test_login_all_without_username_gets_fresh_tokens(
+    routes: Routes, fake_msal: FakeMsal, silent: bool
+) -> None:
+    """On a plain GDAP context, each client signs in as ``login(fresh=True)`` does."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    auth = AuthContext(PARTNER_TENANT, username=PARTNER_USER).get_tenant_context(CUSTOMER_GUID)
+    arm, graph = ArmClient(auth), GraphClient(auth)
+
+    auth.login_all(arm, graph, silent=silent)
+
+    assert fresh_logins(fake_msal) == [False, True, False, True]
+    assert interactive_calls(fake_msal) == []
+    assert auth.username_for(arm) == PARTNER_USER
+
+
+def test_silent_login_all_on_a_context_that_may_prompt_is_refused(
+    fake_msal: FakeMsal,
+) -> None:
+    """A context that opens windows itself cannot promise a call without one."""
+    auth = AuthContext(PARTNER_TENANT, username=PARTNER_USER)
+
+    with pytest.raises(ValueError, match="silent"):
+        auth.login_all(ArmClient(auth), silent=True)
+
+    assert fake_msal.calls == []

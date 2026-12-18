@@ -29,7 +29,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import msal
 import requests
@@ -55,6 +55,7 @@ from azure_auth.auth.errors import (
     AccountSelectionRequired,
     AuthError,
     BrokerUnavailable,
+    ConsentRequired,
     InteractionRequired,
     broker_status,
     entra_error_codes,
@@ -65,6 +66,11 @@ from azure_auth.auth.tenant import MULTI_TENANT_AUTHORITIES, Tenant, as_guid
 from azure_auth.clouds import Cloud, get_cloud
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
 from azure_auth.errors import network_error
+
+if TYPE_CHECKING:
+    # The clients import this module, so these are imported where they are used.
+    from azure_auth._sync.base import ResourceClient as SyncResourceClient
+    from azure_auth.clients.base import ResourceClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1278,6 +1284,118 @@ class AuthContext:
             consent=consent,
         )
 
+    def login_all(self, *clients: SyncResourceClient, silent: bool = False) -> None:
+        """Sign every client in now, with one account for all of them.
+
+        On a context from :meth:`get_tenant_context` with ``username=``, each client gets a new
+        token from Entra through the partner sign-in, as ``client.login(fresh=True)`` does,
+        signing the partner in again at its own tenant where that helps. A Graph client with
+        ``grant_when_possible`` first tries to add its missing scopes through the partner. If
+        every client succeeds, the context uses the partner account for every client. If Entra
+        refuses any of them, every client signs in with the customer account instead; a client
+        refused for missing consent does so on Entra's consent screen, where an administrator
+        can consent for the whole tenant. Any other error is raised. Afterwards
+        the context uses that one account for every client, including clients not passed here
+        and requests on the context itself, and a later refusal is raised and switches nothing.
+        :meth:`partner_error_for` then gives, for every client, the error of the client the
+        partner sign-in failed for.
+
+        With ``silent``, nothing opens a window: the partner is never signed in, and the call
+        never falls back. A failure is raised, and the message of a refusal says whether the
+        partner's saved sign-in still works. Call it again without ``silent`` where windows
+        may open, which tries the partner sign-in again and falls back as above.
+
+        On any other context, each client signs in as ``client.login(fresh=True)`` does.
+
+        If a sign-in fails partway, its error is raised, no account is chosen for any client,
+        and the call can be made again. Tokens already received stay in the cache.
+
+        Args:
+            *clients: Blocking clients (:mod:`azure_auth.sync`) of this context.
+            silent: Never open a window. Refused on a context that may open one itself.
+
+        Raises:
+            TypeError: If a client is an async one; use :meth:`AsyncAuthContext.login_all`.
+            ValueError: If a client is of another context; if this context has already chosen
+                an account for a client or request, which the call could switch; or with
+                ``silent`` on a context that may open a window.
+            AuthError: If a sign-in failed. When both sign-ins failed, the customer's error,
+                carrying the partner's (:attr:`AuthError.partner_error`).
+            NetworkError: If Entra ID could not be reached.
+        """
+        from azure_auth._sync.base import ResourceClient as Client
+
+        self._check_login_all(clients, Client, silent=silent)
+        choices = self._choices
+        if choices is None:
+            for client in clients:
+                client.login(fresh=True)
+            return
+        partner_error = choices.straight_to_customer()
+        refused: SyncResourceClient | None = None
+        if partner_error is None:
+            view = choices.quiet if silent else choices.partner
+            assert view is not None  # noqa: S101 (no partner view: straight_to_customer says)
+            for client in clients:
+                try:
+                    client._login_through(view)
+                except AuthError as exc:
+                    if not client._falls_back(exc):
+                        raise
+                    partner_error, refused = exc, client
+                    break
+        partner_error = fallback.after_partner_pass(choices, partner_error, silent=silent)
+        if partner_error is None:
+            return
+        consent = isinstance(partner_error, ConsentRequired)
+        with choices.signing_in_customer(partner_error):
+            for client in clients:
+                client._login_through(choices.customer, consent=consent and client is refused)
+        choices.choose_all(choices.customer, partner_error)
+
+    def _check_login_all(
+        self,
+        clients: Sequence[SyncResourceClient | ResourceClient],
+        kind: type[SyncResourceClient | ResourceClient],
+        *,
+        silent: bool,
+    ) -> None:
+        """Refuse a ``login_all()`` call before it sends any request.
+
+        Args:
+            clients: The clients passed in.
+            kind: The client base class the call takes: blocking or async.
+            silent: Whether the call may not open a window.
+
+        Raises:
+            TypeError: If a client is not a ``kind``.
+            ValueError: If a client is of another context, an account is already chosen, or
+                ``silent`` is given on a context that may open a window.
+        """
+        for client in clients:
+            if not isinstance(client, kind):
+                raise TypeError(
+                    f"login_all() got a {type(client).__name__} of the other kind: "
+                    "AuthContext.login_all() takes the blocking clients of azure_auth.sync, "
+                    "and AsyncAuthContext.login_all() the async clients of azure_auth"
+                )
+        for client in clients:
+            if client.auth is not self:
+                raise ValueError(
+                    f"A {type(client).__name__} passed to login_all() uses another context; "
+                    "pass only the clients of the context it is called on"
+                )
+        if self._choices is not None and self._choices.any_chosen():
+            raise ValueError(
+                "login_all() must come before any request of this context: an account is "
+                "already chosen for a client or request, and the call could switch it"
+            )
+        if silent and self._choices is None and self._can_prompt and not self.is_app_flow:
+            raise ValueError(
+                "login_all(silent=True) is for a context that opens no window itself, such as "
+                "one from get_tenant_context(); this context may open one"
+            )
+
     def flush_cache(self) -> None:
         """Write the disk cache's unwritten changes to its file.
 
@@ -2369,6 +2487,54 @@ class AsyncAuthContext:
             reauthenticate=reauthenticate,
             consent=consent,
         )
+
+    async def login_all(self, *clients: ResourceClient, silent: bool = False) -> None:
+        """Sign every async client in now, with one account for all of them.
+
+        See :meth:`AuthContext.login_all`. Every sign-in runs in a worker thread, so the event
+        loop is never blocked.
+
+        Args:
+            *clients: Async clients (:mod:`azure_auth`) of this context.
+            silent: Never open a window. Refused on a context that may open one itself.
+
+        Raises:
+            TypeError: If a client is a blocking one; use :meth:`AuthContext.login_all`.
+            ValueError: If a client is of another context; if this context has already chosen
+                an account for a client or request; or with ``silent`` on a context that may
+                open a window.
+            AuthError: If a sign-in failed.
+            NetworkError: If Entra ID could not be reached.
+        """
+        from azure_auth.clients.base import ResourceClient as Client
+
+        self._sync._check_login_all(clients, Client, silent=silent)
+        choices = self._sync._choices
+        if choices is None:
+            for client in clients:
+                await client.login(fresh=True)
+            return
+        partner_error = choices.straight_to_customer()
+        refused: ResourceClient | None = None
+        if partner_error is None:
+            view = choices.quiet if silent else choices.partner
+            assert view is not None  # noqa: S101 (no partner view: straight_to_customer says)
+            for client in clients:
+                try:
+                    await client._login_through(view)
+                except AuthError as exc:
+                    if not client._falls_back(exc):
+                        raise
+                    partner_error, refused = exc, client
+                    break
+        partner_error = fallback.after_partner_pass(choices, partner_error, silent=silent)
+        if partner_error is None:
+            return
+        consent = isinstance(partner_error, ConsentRequired)
+        with choices.signing_in_customer(partner_error):
+            for client in clients:
+                await client._login_through(choices.customer, consent=consent and client is refused)
+        choices.choose_all(choices.customer, partner_error)
 
     async def flush_cache(self) -> None:
         """Write the disk cache's unwritten changes to its file.

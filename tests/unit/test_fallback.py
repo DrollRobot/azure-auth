@@ -27,6 +27,7 @@ from azure_auth.auth.errors import (
     refused_by_entra,
     with_partner_error,
 )
+from azure_auth.auth.fallback import after_partner_pass
 from azure_auth.clients import ArmClient
 from azure_auth.clouds import COMMERCIAL, US_GOV
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
@@ -1277,3 +1278,55 @@ async def test_one_client_requesting_twice_at_once_chooses_once(
     assert [token.token for token in tokens] == ["customer-token", "customer-token"]
     assert accounts_used(fake_msal) == [PARTNER_USER, PARTNER_USER, CUSTOMER_USER]
     assert auth.username_for(arm) == CUSTOMER_USER
+
+
+# ---------------------------------------------------------------- login_all()
+
+
+def test_a_partner_pass_that_worked_puts_every_client_on_the_partner(fake_msal: FakeMsal) -> None:
+    """Every client got its token through the partner: the partner serves every client id."""
+    auth = customer_context()
+    assert auth._choices is not None
+
+    assert after_partner_pass(auth._choices, None, silent=False) is None
+
+    assert auth.username_for("app") == PARTNER_USER
+    assert auth.partner_error_for("app") is None
+    assert fake_msal.calls == []
+
+
+def test_a_partner_refusal_sends_every_client_to_the_customer_account(
+    fake_msal: FakeMsal,
+) -> None:
+    """The refusal is returned for the customer pass, and nothing is chosen before it."""
+    auth = customer_context()
+    assert auth._choices is not None
+    refused = InteractionRequired("refused", tenant_id=CUSTOMER_GUID)
+
+    assert after_partner_pass(auth._choices, refused, silent=False) is refused
+
+    assert auth._choices.any_chosen() is False
+
+
+def test_a_silent_partner_pass_raises_the_refusal(fake_msal: FakeMsal) -> None:
+    """A silent call never falls back: the partner's error is raised, and nothing chosen."""
+    auth = customer_context()
+    assert auth._choices is not None
+    refused = InteractionRequired("refused", tenant_id=CUSTOMER_GUID)
+
+    with pytest.raises(InteractionRequired) as caught:
+        after_partner_pass(auth._choices, refused, silent=True)
+
+    assert caught.value is refused
+    assert auth._choices.any_chosen() is False
+
+
+def test_silent_login_all_on_an_app_flow_is_accepted(fake_msal: FakeMsal) -> None:
+    """An application never opens a window, so it can promise a call without one."""
+    auth = AuthContext(TENANT, client_id="app", client_secret="secret")
+    arm = sync.ArmClient(auth)
+
+    auth.login_all(arm, silent=True)
+
+    assert "for_client" in fake_msal.methods()
+    assert interactive_calls(fake_msal) == []

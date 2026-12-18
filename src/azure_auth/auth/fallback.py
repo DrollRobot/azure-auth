@@ -9,7 +9,8 @@ sign-in still works.
 A customer context, from ``get_tenant_context(tenant, username=...)``, holds a
 :class:`Choices`: the partner view, the quiet view and a context for the customer account. It
 remembers which of them serves each client and each client id, and makes that choice for the
-requests made on the context itself.
+requests made on the context itself. ``login_all()`` makes one choice for every client, with
+:func:`after_partner_pass`.
 """
 
 from __future__ import annotations
@@ -479,8 +480,32 @@ class Choices:
         finally:
             _ANNOUNCED.reset(token)
 
+    @contextlib.contextmanager
+    def signing_in_customer(self, error: AuthError) -> Iterator[None]:
+        """Run the customer sign-ins in this block as ones that the partner's error led to.
+
+        A customer window opened in the block logs ``error`` first (:meth:`announce`).
+
+        Args:
+            error: The partner's error.
+
+        Yields:
+            Nothing.
+
+        Raises:
+            AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`);
+                its message says the partner sign-in was not tried when ``error`` is
+                :attr:`skipped`.
+        """
+        with self.announce(error):
+            try:
+                yield
+            except AuthError as exc:
+                with_partner_error(exc, error, tried=error is not self.skipped)
+                raise
+
     def customer_sign_in(self, error: AuthError, sign_in: Callable[[], _T]) -> _T:
-        """Run a customer sign-in that the partner's error led to.
+        """Run a customer sign-in that the partner's error led to (:meth:`signing_in_customer`).
 
         Args:
             error: The partner's error.
@@ -490,17 +515,11 @@ class Choices:
             What ``sign_in`` returned.
 
         Raises:
-            AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`);
-                its message says the partner sign-in was not tried when ``error`` is
-                :attr:`skipped`.
+            AuthError: The customer's error, carrying ``error``.
             NetworkError: If Entra ID could not be reached.
         """
-        with self.announce(error):
-            try:
-                return sign_in()
-            except AuthError as exc:
-                with_partner_error(exc, error, tried=error is not self.skipped)
-                raise
+        with self.signing_in_customer(error):
+            return sign_in()
 
     # ------------------------------------------------------------------ requests on the context
 
@@ -632,3 +651,37 @@ class Choices:
             )
             if chosen is None:
                 self.choose(client_id, self.customer, self.skipped)
+
+
+def after_partner_pass(
+    choices: Choices, partner_error: AuthError | None, *, silent: bool
+) -> AuthError | None:
+    """Decide which account ``login_all()`` gives every client, after its partner pass.
+
+    The partner pass signs each client in through the partner, until the first refusal that
+    sends a client to the customer account. Both drivers, :meth:`AuthContext.login_all` and
+    :meth:`AsyncAuthContext.login_all`, call this between that pass and the customer pass.
+
+    Args:
+        choices: The choices of the customer context.
+        partner_error: The refusal the partner pass stopped at; the reason it was not run
+            (:meth:`Choices.straight_to_customer`); or ``None`` when every client got its
+            token through the partner.
+        silent: Whether the call may not open a window, so never falls back.
+
+    Returns:
+        ``None`` when every client got its token through the partner, which now serves every
+        client and client id. Otherwise ``partner_error``: every client signs in with the
+        customer account, and then keeps it.
+
+    Raises:
+        AuthError: ``partner_error``, when ``silent``. Nothing is chosen.
+    """
+    if partner_error is None:
+        # The partner pass ran, so the customer is in the partner's cloud.
+        assert choices.partner is not None  # noqa: S101
+        choices.choose_all(choices.partner, None)
+        return None
+    if silent:
+        raise partner_error
+    return partner_error
