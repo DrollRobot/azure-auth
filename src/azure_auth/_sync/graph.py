@@ -222,8 +222,9 @@ class GraphClient(ResourceClient):
         before any work starts. Costs one request to Entra per call.
 
         On a context with ``username=``, the account this client uses is asked; before its
-        first token, the partner account. Nobody signs in and no account is chosen: Entra's
-        refusal is raised, without trying the customer account.
+        first token, the partner account, or the customer account for a customer in another
+        cloud. Nobody signs in and no account is chosen: Entra's refusal is raised, without
+        trying another account.
 
         Returns:
             Short scope names, such as ``User.Read``, without the OpenID Connect ones. Empty
@@ -248,9 +249,11 @@ class GraphClient(ResourceClient):
     def _granted(self, auth: AuthContext, *, fresh: bool = False) -> frozenset[str] | None:
         """Ask silently for ``.default`` and return the scopes its token carries.
 
-        On a partner view that may sign the partner in, a silent refusal is followed by one
-        ``.default`` request that may (:func:`~azure_auth.auth.fallback.through_partner`), so
-        a partner without a usable sign-in signs in at the partner tenant first.
+        On a partner view, a silent refusal is followed by one ``.default`` request through
+        :func:`~azure_auth.auth.fallback.through_partner`. On one that may sign the partner in,
+        a partner without a usable sign-in signs in at the partner tenant first. On the quiet
+        view, which never signs in, the refusal gains a sentence saying whether the partner's
+        saved sign-in still works. Any other context raises the silent refusal as it is.
 
         Args:
             auth: The context to ask: this client's own, or on a context with ``username=``
@@ -273,7 +276,7 @@ class GraphClient(ResourceClient):
                     default, client_id=self._client_id, force_refresh=fresh
                 )
             except InteractionRequired:
-                if not auth._partner_signs_in:
+                if auth._partner_signs_in is None:  # not a partner view
                     raise
                 held = auth.acquire_token(default, client_id=self._client_id, force_refresh=fresh)
         except ConsentRequired:

@@ -410,8 +410,8 @@ class Choices:
         if context is not self.customer or self._first_fallback is not None:
             return
         self._first_fallback = error or AuthError(
-            "The partner sign-in was not tried: an earlier sign-in in this context used the "
-            f"customer account {self.customer.username}, and retry_partner is False."
+            "An earlier sign-in in this context used the customer account "
+            f"{self.customer.username}, and retry_partner is False."
         )
 
     def choose(self, key: object, context: AuthContext, error: AuthError | None) -> None:
@@ -467,9 +467,14 @@ class Choices:
     def straight_to_customer(self) -> AuthError | None:
         """Say whether a new client skips the partner sign-in, and why.
 
+        A client sent to the customer account by this error did not try the partner sign-in
+        itself: its customer sign-in runs with ``tried=False`` (:meth:`signing_in_customer`),
+        and shows no consent screen.
+
         Returns:
             :attr:`skipped`; or, with ``retry_partner=False`` after the first fallback, the
-            partner error of that fallback; else ``None``, and the partner is tried.
+            partner error of that fallback, or an error saying a ``login()`` option made it;
+            else ``None``, and the partner is tried.
         """
         if self.skipped is not None:
             return self.skipped
@@ -481,55 +486,58 @@ class Choices:
     # ------------------------------------------------------------------ the customer sign-in
 
     @contextlib.contextmanager
-    def announce(self, error: AuthError) -> Iterator[None]:
+    def announce(self, error: AuthError, *, tried: bool) -> Iterator[None]:
         """Have a customer window opened in this block log the partner's error first.
 
         The sign-in hook of :attr:`customer` (:func:`customer_sign_in_hook`) reads it, on the
-        thread that signs in, so nothing is logged when the cache answers. When ``error`` is
-        :attr:`skipped`, the line says the partner sign-in was not tried.
+        thread that signs in, so nothing is logged when the cache answers.
 
         Args:
-            error: The partner's error.
+            error: The partner's error, or the reason the partner sign-in was not tried.
+            tried: Whether this request tried the partner sign-in itself. When not, the line
+                says the partner sign-in was not tried.
 
         Yields:
             Nothing.
         """
-        token = _ANNOUNCED.set((error, error is not self.skipped))
+        token = _ANNOUNCED.set((error, tried))
         try:
             yield
         finally:
             _ANNOUNCED.reset(token)
 
     @contextlib.contextmanager
-    def signing_in_customer(self, error: AuthError) -> Iterator[None]:
+    def signing_in_customer(self, error: AuthError, *, tried: bool) -> Iterator[None]:
         """Run the customer sign-ins in this block as ones that the partner's error led to.
 
         A customer window opened in the block logs ``error`` first (:meth:`announce`).
 
         Args:
-            error: The partner's error.
+            error: The partner's error, or the reason the partner sign-in was not tried.
+            tried: Whether this request tried the partner sign-in itself. ``False`` for an
+                error from :meth:`straight_to_customer`.
 
         Yields:
             Nothing.
 
         Raises:
             AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`);
-                its message says the partner sign-in was not tried when ``error`` is
-                :attr:`skipped`.
+                its message says the partner sign-in was not tried unless ``tried``.
         """
-        with self.announce(error):
+        with self.announce(error, tried=tried):
             try:
                 yield
             except AuthError as exc:
-                with_partner_error(exc, error, tried=error is not self.skipped)
+                with_partner_error(exc, error, tried=tried)
                 raise
 
-    def customer_sign_in(self, error: AuthError, sign_in: Callable[[], _T]) -> _T:
+    def customer_sign_in(self, error: AuthError, sign_in: Callable[[], _T], *, tried: bool) -> _T:
         """Run a customer sign-in that the partner's error led to (:meth:`signing_in_customer`).
 
         Args:
-            error: The partner's error.
+            error: The partner's error, or the reason the partner sign-in was not tried.
             sign_in: The request through :attr:`customer`.
+            tried: Whether this request tried the partner sign-in itself.
 
         Returns:
             What ``sign_in`` returned.
@@ -538,7 +546,7 @@ class Choices:
             AuthError: The customer's error, carrying ``error``.
             NetworkError: If Entra ID could not be reached.
         """
-        with self.signing_in_customer(error):
+        with self.signing_in_customer(error, tried=tried):
             return sign_in()
 
     # ------------------------------------------------------------------ requests on the context
@@ -566,8 +574,10 @@ class Choices:
 
         A client id with an account chosen uses it. Otherwise the partner sign-in is tried,
         through :attr:`partner`, and when Entra refuses it (:func:`refused_by_entra`) the
-        customer account signs in, on Entra's consent screen when the partner's error was
-        :class:`ConsentRequired`. The account that gave the token is kept for the client id.
+        customer account signs in, on Entra's consent screen when that refusal was
+        :class:`ConsentRequired`. A request sent straight to the customer account
+        (:meth:`straight_to_customer`) tried no partner sign-in, so shows no consent screen.
+        The account that gave the token is kept for the client id.
 
         Args:
             scopes: Scopes to request.
@@ -592,6 +602,7 @@ class Choices:
                     scope_list, client_id=client_id, claims=claims, force_refresh=force_refresh
                 )
             partner_error = self.straight_to_customer()
+            tried = False
             if partner_error is None and self.partner is not None:
                 try:
                     token = self.partner.acquire_token(
@@ -600,13 +611,14 @@ class Choices:
                 except AuthError as exc:
                     if not refused_by_entra(exc):
                         raise
-                    partner_error = exc
+                    partner_error, tried = exc, True
                 else:
                     self.choose(client_id, self.partner, None)
                     return token
             # Without a partner view, skipped is set, and straight_to_customer() returned it.
             assert partner_error is not None  # noqa: S101
-            consent = isinstance(partner_error, ConsentRequired)
+            # Only this request's own refusal for missing consent shows the consent screen.
+            consent = tried and isinstance(partner_error, ConsentRequired)
             token = self.customer_sign_in(
                 partner_error,
                 lambda: self.customer._acquire(
@@ -617,6 +629,7 @@ class Choices:
                     pick_account=False,
                     consent=consent,
                 ),
+                tried=tried,
             )
             self.choose(client_id, self.customer, partner_error)
             return token
@@ -714,8 +727,9 @@ def customer_pass(
     """Run ``login_all()``'s customer pass, and give every client the customer account after it.
 
     The customer sign-ins in the block run as ones the partner's error led to
-    (:meth:`Choices.signing_in_customer`). When the block ends without an error, the customer
-    account serves every client and client id, with ``partner_error`` as their partner error.
+    (:meth:`Choices.signing_in_customer`), and as ones that did not try the partner sign-in when
+    the partner pass did not run. When the block ends without an error, the customer account
+    serves every client and client id, with ``partner_error`` as their partner error.
 
     Args:
         choices: The choices of the customer context.
@@ -730,6 +744,6 @@ def customer_pass(
         AuthError: The customer's error, carrying ``partner_error``. Nothing is chosen.
         ValueError: :data:`ALREADY_CHOSEN`, if something was chosen while the call ran.
     """
-    with choices.signing_in_customer(partner_error):
+    with choices.signing_in_customer(partner_error, tried=refused is not None):
         yield refused if isinstance(partner_error, ConsentRequired) else None
     choices.choose_all(choices.customer, partner_error)

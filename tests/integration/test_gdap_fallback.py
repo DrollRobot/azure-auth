@@ -19,10 +19,12 @@ import pytest
 from msal import TokenCache
 
 from azure_auth import AuthContext, ExchangeClient, GraphClient, Tenant
+from azure_auth.clients import ResourceClient
 from azure_auth.clients.invoke_command import SYSTEM_MAILBOX
 from azure_auth.clouds import COMMERCIAL
 from azure_auth.sync import ExchangeClient as BlockingExchangeClient
 from azure_auth.sync import GraphClient as BlockingGraphClient
+from azure_auth.sync import ResourceClient as BlockingResourceClient
 from tests.fake_http import Recorder, ok
 from tests.fakes import Call, FakeApp, FakeMsal, Result, token_result
 from tests.fallback_fakes import (
@@ -323,7 +325,7 @@ def expected_anchor(refused: str) -> str:
 
 def check_each_client(
     customer: AuthContext,
-    clients: dict[str, object],
+    clients: dict[str, ResourceClient | BlockingResourceClient],
     recorder: Recorder,
     refused: str,
 ) -> None:
@@ -413,7 +415,9 @@ def test_each_blocking_client_keeps_the_account_that_gave_its_first_token(
 
 
 def check_all_on_the_customer(
-    customer: AuthContext, clients: dict[str, object], recorder: Recorder
+    customer: AuthContext,
+    clients: dict[str, ResourceClient | BlockingResourceClient],
+    recorder: Recorder,
 ) -> None:
     """Check that ``login_all()`` moved both clients to the customer account together.
 

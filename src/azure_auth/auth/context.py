@@ -1023,7 +1023,7 @@ class AuthContext:
             return self
         return self._choices.context_for(client) or self._choices.partner or self._choices.customer
 
-    def username_for(self, client: object) -> str | None:
+    def username_for(self, client: ResourceClient | SyncResourceClient | str) -> str | None:
         """Say which account a client's tokens are issued to.
 
         On a context from :meth:`get_tenant_context` with ``username=``, a client uses the
@@ -1044,7 +1044,9 @@ class AuthContext:
         chosen = self._choices.context_for(client)
         return None if chosen is None else chosen.username
 
-    def partner_error_for(self, client: object) -> AuthError | None:
+    def partner_error_for(
+        self, client: ResourceClient | SyncResourceClient | str
+    ) -> AuthError | None:
         """Return the error that sent a client to the customer account.
 
         Args:
@@ -2326,7 +2328,7 @@ class AsyncAuthContext:
             retry_partner=retry_partner,
         ).aio
 
-    def username_for(self, client: object) -> str | None:
+    def username_for(self, client: ResourceClient | SyncResourceClient | str) -> str | None:
         """Say which account a client's tokens are issued to; see :meth:`AuthContext.username_for`.
 
         Args:
@@ -2337,7 +2339,9 @@ class AsyncAuthContext:
         """
         return self._sync.username_for(client)
 
-    def partner_error_for(self, client: object) -> AuthError | None:
+    def partner_error_for(
+        self, client: ResourceClient | SyncResourceClient | str
+    ) -> AuthError | None:
         """Return the error that sent a client to the customer account.
 
         See :meth:`AuthContext.partner_error_for`.

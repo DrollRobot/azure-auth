@@ -138,6 +138,9 @@ class ResourceClient:
         self._http = httpx2.AsyncClient(timeout=timeout, transport=transport)
         # Held while this client chooses its account, on a context with a customer account.
         self._choosing = asyncio.Lock()
+        # Whether this client's first token came from Entra's consent screen, after its own
+        # partner sign-in was refused for missing consent (_customer_token).
+        self._consented_at_fallback = False
 
     # ------------------------------------------------------------------ configuration
 
@@ -303,7 +306,7 @@ class ResourceClient:
         else:
             chosen = choices.context_for(self)
             await self._token()
-            if chosen is None and isinstance(choices.error_for(self), ConsentRequired):
+            if chosen is None and self._consented_at_fallback:
                 # The fallback has just signed the customer in on the consent screen. Entra
                 # issued that token, and can refuse a refresh for a second or two after it.
                 # This relies on _customer_token taking the token the consent sign-in left in
@@ -367,7 +370,9 @@ class ResourceClient:
         ``username=``, the first token chooses the account this client keeps for its life.
         The partner sign-in is tried first, signing the partner in again at the partner tenant
         where that helps. When Entra refuses it, the customer account signs in, on Entra's
-        consent screen when consent was missing. Any other error is raised and chooses
+        consent screen when consent was missing. A client sent straight to the customer
+        account (:meth:`~azure_auth.auth.fallback.Choices.straight_to_customer`) tries no
+        partner sign-in, so shows no consent screen. Any other error is raised and chooses
         nothing. Each client chooses for itself, one request at a time.
 
         Args:
@@ -394,6 +399,7 @@ class ResourceClient:
             if chosen is not None:  # chosen by another request of this client meanwhile
                 return await self._token_from(chosen, claims=claims, force_refresh=force_refresh)
             partner_error = choices.straight_to_customer()
+            tried = False
             if partner_error is None:
                 # Without a partner view, skipped is set, and straight_to_customer() returned it.
                 partner = choices.partner
@@ -405,12 +411,12 @@ class ResourceClient:
                 except AuthError as exc:
                     if not self._falls_back(exc):
                         raise
-                    partner_error = exc
+                    partner_error, tried = exc, True
                 else:
                     choices.choose(self, partner, None)
                     return token
             return await self._customer_token(
-                partner_error, claims=claims, force_refresh=force_refresh
+                partner_error, tried=tried, claims=claims, force_refresh=force_refresh
             )
 
     def _falls_back(self, error: AuthError) -> bool:
@@ -443,17 +449,19 @@ class ResourceClient:
         )
 
     async def _customer_token(
-        self, error: AuthError, *, claims: str | None, force_refresh: bool
+        self, error: AuthError, *, tried: bool, claims: str | None, force_refresh: bool
     ) -> AccessTokenInfo:
         """Sign the customer account in for this client, after the partner's error.
 
-        A customer window opened here is preceded by the partner's error at INFO. When that
-        error is :class:`ConsentRequired`, the customer account signs in on Entra's consent
-        screen first, so an administrator can consent for the whole tenant. On success, this
-        client keeps the customer account.
+        A customer window opened here is preceded by the partner's error at INFO. When this
+        client's own partner sign-in was refused with :class:`ConsentRequired`, the customer
+        account signs in on Entra's consent screen first, so an administrator can consent for
+        the whole tenant. On success, this client keeps the customer account.
 
         Args:
             error: The partner's error, or the reason the partner sign-in was not tried.
+            tried: Whether this client tried the partner sign-in itself. ``False`` for an
+                error from :meth:`~azure_auth.auth.fallback.Choices.straight_to_customer`.
             claims: Claims challenge to satisfy, as a JSON string.
             force_refresh: Skip cached access tokens.
 
@@ -470,8 +478,8 @@ class ResourceClient:
         auth = choices.customer
         # The partner's error is set in the current context, where the customer context's
         # sign-in hook reads it; the async view's worker threads get a copy (asyncio.to_thread).
-        with choices.signing_in_customer(error):
-            consent = isinstance(error, ConsentRequired)
+        with choices.signing_in_customer(error, tried=tried):
+            consent = tried and isinstance(error, ConsentRequired)
             if consent:
                 await auth.aio.login(client_id=self._client_id, scopes=self._scopes, consent=True)
             # The consent screen's token is fresh, and Entra can refuse a refresh for a
@@ -480,6 +488,7 @@ class ResourceClient:
                 auth, claims=claims, force_refresh=force_refresh and not consent
             )
         choices.choose(self, auth, error)
+        self._consented_at_fallback = consent
         return token
 
     def _url(self, url: str) -> httpx2.URL:

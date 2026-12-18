@@ -474,6 +474,82 @@ def test_without_retry_partner_a_later_client_goes_straight_to_the_customer(
     assert auth.partner_error_for(later) is not None
 
 
+def without_retry_partner() -> AuthContext:
+    """Build a customer context with ``retry_partner=False``.
+
+    Returns:
+        The context.
+    """
+    home = AuthContext(PARTNER_TENANT, username=PARTNER_USER)
+    return home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, retry_partner=False)
+
+
+def test_without_retry_partner_a_later_client_opens_no_consent_screen(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """Only the client refused for missing consent shows it; a later one signs in plainly."""
+    routes.partner_here = lambda call: refusal(65001)
+    auth = without_retry_partner()
+    ArmClient(auth).login()
+
+    later = GraphClient(auth)
+    later.login()
+
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent"), (CUSTOMER_GUID, None)]
+    assert auth.username_for(later) == CUSTOMER_USER
+    assert isinstance(auth.partner_error_for(later), ConsentRequired)
+
+
+def test_without_retry_partner_a_later_fresh_login_proves_a_cached_token(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A later client showed no consent screen, so its cached customer token is proved."""
+    routes.partner_here = lambda call: refusal(65001)
+    auth = without_retry_partner()
+    ArmClient(auth).login()
+    routes.customer = lambda call: token_result("customer-token")
+    calls = len(fake_msal.calls)
+
+    GraphClient(auth).login(fresh=True)
+
+    later_calls = fake_msal.calls[calls:]
+    assert [call.method for call in later_calls] == ["silent", "silent"]
+    assert [call.kwargs["force_refresh"] for call in later_calls] == [False, True]
+
+
+def test_without_retry_partner_a_later_client_is_logged_as_not_tried(
+    fake_msal: FakeMsal, routes: Routes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The first client's line says the partner failed; a later client's that it was not tried."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    refuse_the_partner(routes)
+    auth = without_retry_partner()
+    ArmClient(auth).login()
+    GraphClient(auth).login()
+
+    first, later = (record.getMessage() for record in caplog.records)
+    assert f"{auth.tenant} failed (invalid_grant" in first
+    assert f"{auth.tenant} was not tried (invalid_grant" in later
+    assert "failed" not in later
+
+
+def test_without_retry_partner_a_later_client_failing_says_the_partner_was_not_tried(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """After a login option chose the customer, a later client's error says not tried, once."""
+    auth = without_retry_partner()
+    ArmClient(auth).login(reauthenticate=True)
+    routes.sign_in = lambda call: error_result("access_denied")
+
+    with pytest.raises(AuthError) as caught:
+        GraphClient(auth).login()
+
+    message = str(caught.value)
+    assert message.startswith("partner: not tried (An earlier sign-in in this context used ")
+    assert "retry_partner is False); customer: access_denied" in message
+    assert message.count("not tried") == 1
+
+
 def test_a_client_of_a_customer_in_another_cloud_never_tries_the_partner(
     fake_msal: FakeMsal, routes: Routes
 ) -> None:
@@ -1040,18 +1116,51 @@ def test_silent_login_all_keeps_every_client_on_the_partner_when_all_succeed(
     ],
     ids=["still-works", "no-longer-works"],
 )
+@pytest.mark.parametrize(
+    "make_client",
+    [ArmClient, GraphClient, lambda auth: GraphClient(auth, scopes=["User.Read.All"])],
+    ids=["arm", "graph", "graph-scopes"],
+)
 def test_silent_login_all_says_whether_the_saved_sign_in_still_works(
-    auth: AuthContext, routes: Routes, fake_msal: FakeMsal, home: Script, sentence: str
+    auth: AuthContext,
+    routes: Routes,
+    fake_msal: FakeMsal,
+    home: Script,
+    sentence: str,
+    make_client: Callable[[AuthContext], ArmClient | GraphClient],
 ) -> None:
-    """The silent request to the partner tenant is made, and its answer is in the message."""
+    """The silent request to the partner tenant is made, and its answer is in the message.
+
+    A Graph client that names scopes is refused at its scope check, which says it too.
+    """
     routes.partner_here = lambda call: refusal(50173)
     routes.partner_home = home
 
     with pytest.raises(InteractionRequired) as caught:
-        auth.login_all(ArmClient(auth), silent=True)
+        auth.login_all(make_client(auth), silent=True)
 
     assert sentence in str(caught.value)
     assert interactive_calls(fake_msal) == []
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+
+
+def test_granted_scopes_after_the_partner_was_chosen_says_whether_the_sign_in_works(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """A client on the partner is refused silently: the message says why, and nobody signs in."""
+    routes.partner_here = lambda call: holding("User.Read.All")
+    graph = GraphClient(auth, scopes=["User.Read.All"])
+    graph.login()
+    assert auth.username_for(graph) == PARTNER_USER
+    routes.partner_here = lambda call: refusal(50173)
+    routes.partner_home = lambda call: token_result("home-token")
+
+    with pytest.raises(InteractionRequired, match="still works; the customer tenant refused it"):
+        graph.granted_scopes()
+
+    assert interactive_calls(fake_msal) == []
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for(graph) == PARTNER_USER
 
 
 def test_silent_login_all_then_login_all_falls_back(

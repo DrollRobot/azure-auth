@@ -1101,6 +1101,85 @@ def test_without_retry_partner_a_login_option_also_skips_the_partner_later(
     assert "retry_partner" in str(auth.partner_error_for("other"))
 
 
+def test_without_retry_partner_a_later_client_id_opens_no_consent_screen(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """Only the request refused for missing consent shows it; a later one signs in plainly."""
+    routes.partner_here = lambda call: refusal(65001)
+    auth = customer_context(retry_partner=False)
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    auth.acquire_token([GRAPH_SCOPE], client_id="other")
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent"), (CUSTOMER_GUID, None)]
+    assert isinstance(auth.partner_error_for("other"), ConsentRequired)
+
+
+def first_fallback_by_refusal(auth: AuthContext, routes: Routes) -> None:
+    """Send client id ``app`` to the customer account: Entra refuses the partner.
+
+    Args:
+        auth: The customer context.
+        routes: The scripts.
+    """
+    refuse_the_partner(routes)
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+
+
+def first_fallback_by_login_option(auth: AuthContext, routes: Routes) -> None:
+    """Send client id ``app`` to the customer account: a login option signs it in.
+
+    Args:
+        auth: The customer context.
+        routes: The scripts.
+    """
+    auth.login(client_id="app", scopes=[ARM_SCOPE], reauthenticate=True)
+
+
+@pytest.mark.parametrize(
+    ("first_fallback", "reason"),
+    [
+        (first_fallback_by_refusal, "invalid_grant: "),
+        (first_fallback_by_login_option, "An earlier sign-in in this context used "),
+    ],
+    ids=["refusal", "login-option"],
+)
+def test_without_retry_partner_a_later_sign_in_is_logged_as_not_tried(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    caplog: pytest.LogCaptureFixture,
+    first_fallback: Callable[[AuthContext, Routes], None],
+    reason: str,
+) -> None:
+    """A later client id skipped the partner: its line says not tried, and not failed."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    auth = customer_context(retry_partner=False)
+    first_fallback(auth, routes)
+    caplog.clear()
+    auth.acquire_token([GRAPH_SCOPE], client_id="other")
+    (record,) = caplog.records
+    message = record.getMessage()
+    assert message.startswith(
+        f"The partner sign-in to tenant {auth.tenant} was not tried ({reason}"
+    )
+    assert "failed" not in message
+    assert message.count("not tried") == 1
+
+
+def test_without_retry_partner_both_sign_ins_failing_say_the_partner_was_not_tried(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """After a login option, a later failure says the partner sign-in was not tried, once."""
+    auth = customer_context(retry_partner=False)
+    auth.login(client_id="app", scopes=[ARM_SCOPE], reauthenticate=True)
+    routes.sign_in = lambda call: error_result("access_denied")
+    with pytest.raises(AuthError) as caught:
+        auth.acquire_token([ARM_SCOPE], client_id="other")
+    message = str(caught.value)
+    assert message.startswith("partner: not tried (An earlier sign-in in this context used ")
+    assert "retry_partner is False); customer: access_denied" in message
+    assert message.count("not tried") == 1
+    assert "retry_partner" in str(caught.value.partner_error)
+
+
 def test_a_customer_in_another_cloud_never_tries_the_partner(
     fake_msal: FakeMsal, routes: Routes
 ) -> None:

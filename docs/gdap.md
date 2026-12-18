@@ -194,7 +194,8 @@ account; the next client tries the partner again, with a new window if needed.
   client of the context goes straight to it, and no more partner windows open.
   `partner_error_for()` then gives those clients the first client's partner error. When the
   first client reached the customer account through a `login()` option, it gives an error
-  saying the partner sign-in was not tried.
+  saying so. These clients never tried the partner sign-in, so they show no consent screen,
+  and their log line and errors say the partner sign-in was not tried.
 - **Exchange and Security & Compliance** route a client on the partner account through the
   customer's system mailbox, and a client on the customer account through that account's own
   mailbox (`UPN:<username>`), as a context of the customer's own would.
@@ -290,10 +291,13 @@ in the partner's cloud, and a customer in another cloud fails both sign-ins.
 
 The context raises the customer account's error, of its own class, with both reasons in its
 message: `partner: <why>; customer: <why>`, or `partner: not tried (<why>); customer: <why>`
-for a customer in another cloud. Its `partner_error` attribute holds the partner's error, so
+for a customer in another cloud and for a client sent straight to the customer account by
+`retry_partner=False`. Its `partner_error` attribute holds the partner's error, so
 code can handle each one itself:
 
 ```python
+from azure_auth import AuthError
+
 try:
     users = await graph.get_all("/users")
 except AuthError as error:
