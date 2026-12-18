@@ -1,4 +1,4 @@
-"""Tests for the GDAP fallback: its error helpers, and the shared partner sign-in."""
+"""Tests for the GDAP fallback: its error helpers, the shared partner sign-in, the partner view."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ from collections.abc import Callable
 from concurrent.futures import Future
 
 import pytest
+import requests
+from msal import BrowserInteractionTimeoutError
 
-from azure_auth import AuthContext
+from azure_auth import AuthContext, Tenant
 from azure_auth.auth.errors import (
     AccountSelectionRequired,
     AuthError,
@@ -20,8 +22,10 @@ from azure_auth.auth.errors import (
     refused_by_entra,
     with_partner_error,
 )
+from azure_auth.clouds import COMMERCIAL
 from azure_auth.errors import NetworkError
-from tests.fakes import Call, FakeMsal, Result, error_result, token_result
+from tests.fakes import Call, FakeMsal, Result, error_result, tenant_guid, token_result
+from tests.fallback_fakes import CUSTOMER_GUID, PARTNER_USER, Routes, install, interactive_calls
 
 pytestmark = pytest.mark.unit
 
@@ -300,3 +304,329 @@ def test_a_finished_sign_in_left_behind_is_not_waited_for(fake_msal: FakeMsal) -
     home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
     assert fake_msal.methods().count("interactive") == 1
     assert home._signing_in == {}
+
+
+# ---------------------------------------------------------------- the partner view
+
+TENANT_GUID = tenant_guid(TENANT)
+GRAPH_SCOPE = "https://graph.microsoft.com/User.Read"
+
+
+def refusal(code: int, error: str = "invalid_grant") -> Result:
+    """Build Entra's refusal of a token request, with one AADSTS code.
+
+    Args:
+        code: The AADSTS code.
+        error: The OAuth error.
+
+    Returns:
+        The failed MSAL result.
+    """
+    return error_result(error, f"AADSTS{code}: refused.", error_codes=[code])
+
+
+def signed_in(call: Call) -> bool:
+    """Say whether a window opened before ``call``, as a test's script asks to answer it.
+
+    Args:
+        call: The request being answered.
+
+    Returns:
+        ``True`` once any interactive sign-in has been recorded.
+    """
+    return any(made.method == "interactive" for made in call.app.module.calls)
+
+
+@pytest.fixture
+def routes(fake_msal: FakeMsal) -> Routes:
+    """Route the fake's calls by account and tenant; nobody has a sign-in until a test says.
+
+    Args:
+        fake_msal: The fake ``msal`` module.
+
+    Returns:
+        The scripts, for the test to set.
+    """
+    scripted = Routes()
+    install(fake_msal, scripted)
+    return scripted
+
+
+def partner_view(home: AuthContext | None = None, *, signs_in: bool = True) -> AuthContext:
+    """Build a partner view of the customer tenant.
+
+    Args:
+        home: The partner's home context; a new one when ``None``.
+        signs_in: Whether the view may sign the partner in at the partner tenant.
+
+    Returns:
+        The view.
+    """
+    home = home or AuthContext(TENANT, username=PARTNER_USER)
+    return home._partner_view(Tenant(CUSTOMER_GUID, COMMERCIAL), signs_in=signs_in)
+
+
+def test_a_partner_view_is_a_gdap_context_kept_apart(fake_msal: FakeMsal) -> None:
+    """The view shares the home's settings and cannot prompt; no other context changes."""
+    home = AuthContext(TENANT, username=PARTNER_USER)
+    view = partner_view(home)
+    assert view._given is home._given
+    assert view.home is home
+    assert view.tenant.guid == CUSTOMER_GUID
+    assert view._can_prompt is False
+    assert view._partner_signs_in is True
+    assert home._tenant_contexts == {}
+    assert home._partner_signs_in is None
+    assert home.get_tenant_context(CUSTOMER_GUID) is not view
+    assert home.get_tenant_context(CUSTOMER_GUID)._partner_signs_in is None
+
+
+def test_a_partner_without_a_sign_in_signs_in_at_home_and_tries_again(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """No sign-in for the client id: the partner signs in at home, then the request is retried."""
+    routes.partner_here = lambda call: token_result("partner-token") if signed_in(call) else None
+    view = partner_view()
+    assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert interactive_calls(fake_msal) == [(TENANT_GUID, None)]
+    assert fake_msal.methods() == ["silent", "silent", "interactive", "silent"]
+    assert fake_msal.calls[2].scopes == [ARM_SCOPE]
+
+
+def test_the_partner_signs_in_for_the_resource_of_the_first_scope(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner signs in for ``<resource>/.default``, the resource of the first scope."""
+    routes.partner_here = lambda call: token_result("partner-token") if signed_in(call) else None
+    partner_view().acquire_token([GRAPH_SCOPE], client_id="app")
+    assert [call.scopes for call in fake_msal.calls if call.method == "interactive"] == [
+        ["https://graph.microsoft.com/.default"]
+    ]
+
+
+@pytest.mark.parametrize("code", [50078, 70043])
+def test_a_too_old_sign_in_asks_for_the_password_again(
+    fake_msal: FakeMsal, routes: Routes, code: int
+) -> None:
+    """A sign-in the customer finds too old: the partner enters the password again."""
+    routes.partner_here = lambda call: (
+        token_result("partner-token") if signed_in(call) else refusal(code)
+    )
+    view = partner_view()
+    assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert interactive_calls(fake_msal) == [(TENANT_GUID, "login")]
+    assert fake_msal.methods() == ["silent", "interactive", "silent"]
+
+
+def test_a_newer_sign_in_by_another_request_is_used_without_a_window(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner signed in again while this request ran: it tries that sign-in, no window."""
+    home = AuthContext(TENANT, username=PARTNER_USER)
+
+    def partner_here(call: Call) -> Result | None:
+        if signed_in(call):
+            return token_result("partner-token")
+        # Another request signs the partner in again before this one is refused.
+        home.login(client_id="app", scopes=[ARM_SCOPE], reauthenticate=True)
+        return refusal(50078)
+
+    routes.partner_here = partner_here
+    view = partner_view(home)
+    assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert fake_msal.methods() == ["silent", "interactive", "silent"]
+
+
+def test_a_saved_sign_in_that_stopped_working_signs_the_partner_in_again(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """Refused at the partner tenant too (AADSTS700082): the partner signs in again."""
+    routes.partner_here = lambda call: (
+        token_result("partner-token") if signed_in(call) else refusal(700082)
+    )
+    routes.partner_home = lambda call: refusal(700082)
+    view = partner_view()
+    assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert interactive_calls(fake_msal) == [(TENANT_GUID, None)]
+    # The check at home, then login()'s own silent try, then the window.
+    assert fake_msal.methods() == ["silent", "silent", "silent", "interactive", "silent"]
+    check = fake_msal.calls[1]
+    assert (check.scopes, check.kwargs["force_refresh"]) == ([ARM_SCOPE], True)
+    assert check.app.authority.endswith(TENANT_GUID)
+
+
+def test_a_refusal_the_partner_tenant_does_not_share_is_raised_without_a_window(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner tenant still issues tokens: the customer tenant refused, so it is raised."""
+    routes.partner_here = lambda call: refusal(50020)
+    routes.partner_home = lambda call: token_result("home-token")
+    with pytest.raises(InteractionRequired) as caught:
+        partner_view().acquire_token([ARM_SCOPE], client_id="app")
+    assert caught.value.error_codes == {50020}
+    assert fake_msal.methods() == ["silent", "silent"]
+
+
+def time_out(call: Call) -> Result:
+    """Stand in for a browser window nobody answered.
+
+    Args:
+        call: The sign-in.
+
+    Raises:
+        BrowserInteractionTimeoutError: Always.
+    """
+    raise BrowserInteractionTimeoutError("timed out")
+
+
+@pytest.mark.parametrize(
+    "sign_in",
+    [lambda call: error_result("access_denied"), time_out],
+    ids=["closed", "timed-out"],
+)
+def test_a_closed_partner_window_raises_the_original_refusal(
+    fake_msal: FakeMsal, routes: Routes, sign_in: Callable[[Call], Result]
+) -> None:
+    """A partner window closed or left unanswered: the customer's refusal is raised."""
+    routes.partner_here = lambda call: refusal(50078)
+    routes.sign_in = sign_in
+    with pytest.raises(InteractionRequired) as caught:
+        partner_view().acquire_token([ARM_SCOPE], client_id="app")
+    assert caught.value.error_codes == {50078}
+    assert type(caught.value.__cause__) is AuthError
+    assert fake_msal.methods() == ["silent", "interactive"]
+
+
+def unreachable(call: Call) -> Result:
+    """Stand in for a sign-in whose request to Entra found no network.
+
+    Args:
+        call: The sign-in.
+
+    Raises:
+        requests.ConnectionError: Always.
+    """
+    raise requests.ConnectionError("no route to host")
+
+
+def server_error(call: Call) -> Result:
+    """Stand in for a sign-in Entra answered with a 5xx.
+
+    Args:
+        call: The sign-in.
+
+    Raises:
+        requests.HTTPError: Always.
+    """
+    raise requests.HTTPError("503 Server Error")
+
+
+def locked(call: Call) -> Result:
+    """Stand in for a sign-in whose token could not be written to a locked keyring.
+
+    Args:
+        call: The sign-in.
+
+    Raises:
+        KeyringLocked: Always.
+    """
+    raise KeyringLocked("the keyring is locked")
+
+
+@pytest.mark.parametrize(
+    ("sign_in", "raised"),
+    [(unreachable, NetworkError), (server_error, AuthError), (locked, KeyringLocked)],
+    ids=["network", "server-error", "keyring"],
+)
+def test_a_network_error_in_the_partner_sign_in_is_raised(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    sign_in: Callable[[Call], Result],
+    raised: type[Exception],
+) -> None:
+    """A network, server or local error in the partner sign-in is raised as it is."""
+    routes.partner_here = lambda call: refusal(50078)
+    routes.sign_in = sign_in
+    with pytest.raises(raised) as caught:
+        partner_view().acquire_token([ARM_SCOPE], client_id="app")
+    assert type(caught.value) is raised
+
+
+def test_a_silent_request_never_signs_the_partner_in(fake_msal: FakeMsal, routes: Routes) -> None:
+    """A silent request through the view is refused as in any GDAP context, with no window."""
+    view = partner_view()
+    with pytest.raises(InteractionRequired):
+        view.acquire_token_silently([ARM_SCOPE], client_id="app")
+    assert fake_msal.methods() == ["silent"]
+
+
+@pytest.mark.parametrize("option", ["pick_account", "reauthenticate", "consent"])
+def test_login_options_on_the_view_never_sign_the_partner_in(
+    fake_msal: FakeMsal, routes: Routes, option: str
+) -> None:
+    """A window in the customer tenant is never the partner's: the view refuses it as is."""
+    with pytest.raises(InteractionRequired):
+        partner_view().login(client_id="app", scopes=[ARM_SCOPE], **{option: True})
+    assert fake_msal.methods() == []
+
+
+@pytest.mark.parametrize(
+    ("home", "sentence"),
+    [
+        (
+            lambda call: token_result("home-token"),
+            "The partner's saved sign-in still works; the customer tenant refused it.",
+        ),
+        (
+            lambda call: refusal(50173),
+            "The partner's saved sign-in no longer works: invalid_grant: AADSTS50173: refused.",
+        ),
+    ],
+    ids=["works", "stopped"],
+)
+def test_the_quiet_view_says_whether_the_saved_sign_in_still_works(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    home: Callable[[Call], Result],
+    sentence: str,
+) -> None:
+    """The quiet view never signs in; its error says what the partner tenant answered."""
+    routes.partner_here = lambda call: refusal(50078)
+    routes.partner_home = home
+    with pytest.raises(InteractionRequired) as caught:
+        partner_view(signs_in=False).acquire_token([ARM_SCOPE], client_id="app")
+    assert caught.value.error_codes == {50078}
+    assert str(caught.value) == f"invalid_grant: AADSTS50078: refused. {sentence}"
+    assert fake_msal.methods() == ["silent", "silent"]
+    assert fake_msal.calls[1].kwargs["force_refresh"] is True
+
+
+def test_a_still_refused_partner_after_a_new_sign_in_is_raised(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner signs in again once; a refusal after that is raised."""
+    routes.partner_here = lambda call: refusal(50078)
+    with pytest.raises(InteractionRequired) as caught:
+        partner_view().acquire_token([ARM_SCOPE], client_id="app")
+    assert caught.value.error_codes == {50078}
+    assert fake_msal.methods() == ["silent", "interactive", "silent"]
+
+
+@pytest.mark.parametrize(
+    ("home", "raised"),
+    [(unreachable, NetworkError), (server_error, AuthError)],
+    ids=["network", "server-error"],
+)
+def test_a_failed_check_at_the_partner_tenant_is_raised(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    home: Callable[[Call], Result],
+    raised: type[Exception],
+) -> None:
+    """The check at the partner tenant failing, not refused, is raised; nobody signs in."""
+    routes.partner_here = lambda call: refusal(700082)
+    routes.partner_home = home
+    with pytest.raises(raised) as caught:
+        partner_view().acquire_token([ARM_SCOPE], client_id="app")
+    assert type(caught.value) is raised
+    assert fake_msal.methods() == ["silent", "silent"]

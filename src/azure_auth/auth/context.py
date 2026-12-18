@@ -41,7 +41,7 @@ from msal.exceptions import MsalServiceError
 # acquire_token_interactive always uses the default; see .local/DECISIONS.md.
 from msal.oauth2cli.authcode import AuthCodeReceiver
 
-from azure_auth.auth import cng
+from azure_auth.auth import cng, fallback
 from azure_auth.auth import managed_identity as host_identity
 from azure_auth.auth.cache import CacheKind, DiskTokenCache, build_cache
 from azure_auth.auth.credentials import (
@@ -623,6 +623,9 @@ class AuthContext:
         # requests that wait for them (_sign_in_partner).
         self._sign_ins: dict[str, int] = {}
         self._signing_in: dict[tuple[str, bool], Future[None]] = {}
+        # On a partner view (_partner_view): whether it may sign the partner in at the partner
+        # tenant. None on every other context.
+        self._partner_signs_in: bool | None = None
 
     def __repr__(self) -> str:
         """Describe the context without revealing credentials.
@@ -767,6 +770,32 @@ class AuthContext:
                 # First addressed by GUID, now by name: keep what the name's lookup found.
                 context._tenant = found
             return context
+
+    def _partner_view(self, tenant: Tenant, *, signs_in: bool) -> AuthContext:
+        """Build a GDAP context for a customer tenant that renews the partner's sign-in.
+
+        The view is built as :meth:`get_tenant_context` builds a context: it shares this
+        context's settings and :attr:`home`, and never prompts in the customer tenant. When
+        the customer tenant refuses a token, it signs the partner in at the partner tenant
+        where that helps (:func:`fallback.through_partner`). It is not kept with the contexts
+        :meth:`get_tenant_context` returns, so those never sign in.
+
+        Args:
+            tenant: The customer tenant.
+            signs_in: Whether the view may sign the partner in. Without, the view only says
+                in its errors whether the partner's saved sign-in still works.
+
+        Returns:
+            The new view.
+        """
+        view = AuthContext.__new__(AuthContext)
+        view._tenant = tenant
+        view._given = self._given
+        view._can_prompt = False
+        view._home = self._home
+        view._init_state()
+        view._partner_signs_in = signs_in
+        return view
 
     # ------------------------------------------------------------------ public token API
 
@@ -1105,6 +1134,57 @@ class AuthContext:
         return self._from_entra.get(self._token_key(scopes, client_id), False)
 
     def _acquire(
+        self,
+        scopes: Iterable[str],
+        client_id: str | None,
+        claims: str | None,
+        force_refresh: bool,
+        *,
+        pick_account: bool,
+        reauthenticate: bool = False,
+        consent: bool = False,
+        silent_only: bool = False,
+    ) -> AccessTokenInfo:
+        """Acquire a token, through the partner's sign-in on a partner view.
+
+        On a partner view (:meth:`_partner_view`), a request that may sign in, and asks for no
+        window of its own, goes to :func:`fallback.through_partner`. Every other request is
+        made once, as it is (:meth:`_acquire_once`).
+
+        Args:
+            scopes: Scopes to request.
+            client_id: Client id chosen by the caller, if any.
+            claims: Claims challenge to satisfy.
+            force_refresh: Skip cached access tokens.
+            pick_account: Show the account picker, even when a silent token is available.
+            reauthenticate: Have Entra ask for the password again, even when a silent token
+                is available.
+            consent: Have Entra show its consent screen, even when a silent token is
+                available.
+            silent_only: Never prompt, even where this context may: fail instead.
+
+        Returns:
+            The token with its expiry time and type.
+        """
+        scope_list = list(scopes)
+        if self._partner_signs_in is not None and not (
+            silent_only or pick_account or reauthenticate or consent
+        ):
+            return fallback.through_partner(
+                self, scope_list, self.resolve_client_id(client_id), claims, force_refresh
+            )
+        return self._acquire_once(
+            scope_list,
+            client_id,
+            claims,
+            force_refresh,
+            pick_account=pick_account,
+            reauthenticate=reauthenticate,
+            consent=consent,
+            silent_only=silent_only,
+        )
+
+    def _acquire_once(
         self,
         scopes: Iterable[str],
         client_id: str | None,
