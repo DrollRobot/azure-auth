@@ -417,7 +417,8 @@ class Tenant:
             ValueError: If ``username`` is not a username, or ``clouds`` is empty or names a
                 cloud that is not a known one.
             TenantNotFound: If no sign-in host knows the username's domain, or no tenant has
-                the domain the user lookup gave.
+                the domain the user lookup gave, or ``cloud`` is not the commercial cloud and
+                the username is a personal account's.
             AmbiguousTenant: See :meth:`lookup`.
             NetworkError: If either lookup finds nothing and a sign-in host that might have
                 answered could not be reached.
@@ -427,6 +428,12 @@ class Tenant:
             username, cloud, clouds=clouds, timeout=timeout, transport=transport
         )
         if realm.consumer:
+            if cloud is not None and cloud.authority_host != COMMERCIAL.authority_host:
+                raise TenantNotFound(
+                    f"{username!r} is a personal Microsoft account, and personal accounts are "
+                    f"in the Commercial cloud only, not the {cloud.name} cloud",
+                    name=username,
+                )
             return cls(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
         return cls.lookup(realm.domain, cloud, clouds=clouds, timeout=timeout, transport=transport)
 

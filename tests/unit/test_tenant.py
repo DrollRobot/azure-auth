@@ -741,3 +741,14 @@ def test_a_reply_from_another_cloud_does_not_stand_in_for_a_failed_own_cloud(
     )
     with pytest.raises(error, match="tenant="):
         Tenant.lookup_user("someone@gmail.com", transport=recorder.transport)
+
+
+def test_a_personal_address_is_not_found_in_a_cloud_without_personal_accounts() -> None:
+    # Personal accounts are in the commercial cloud only; the caller's cloud is not changed.
+    recorder = realm_by_host({COM: CONSUMER, US: CONSUMER, CN: CONSUMER})
+    with pytest.raises(TenantNotFound, match="USGov") as caught:
+        Tenant.lookup_user("someone@gmail.com", US_GOV, transport=recorder.transport)
+    assert caught.value.name == "someone@gmail.com"
+    assert Tenant.lookup_user(
+        "someone@gmail.com", COMMERCIAL, transport=recorder.transport
+    ) == Tenant(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
