@@ -108,18 +108,27 @@ partner in again by itself. In any other customer context, sign in again in the 
 with `login(reauthenticate=True)`, through a client with the same client id, then retry:
 
 ```python
-async with GraphClient(partner, scopes=["DelegatedAdminRelationship.Read.All"]) as home:
-    await home.login(reauthenticate=True)
-users = await graph.get_all("/users")
+STALE_SIGN_IN = {50078, 70043}
+
+try:
+    users = await graph.get_all("/users")
+except InteractionRequired as error:
+    if not error.error_codes & STALE_SIGN_IN:
+        raise
+    async with GraphClient(partner, scopes=["DelegatedAdminRelationship.Read.All"]) as home:
+        await home.login(reauthenticate=True)
+    users = await graph.get_all("/users")
 ```
 
 ## Fall back to a customer account
 
-GDAP can't reach a customer that has no relationship with the partner, hasn't given the
-partner's group the role the work needs, or hasn't consented to the application. For such a
-customer, give `get_tenant_context()` an account in that customer's tenant (the customer
-account). The context tries the partner's sign-in first, and signs in with the customer
-account where Entra refuses it.
+Entra refuses the partner a token for a customer that has no relationship with the partner,
+or none that covers the partner user, and for a customer that hasn't consented to the
+application. For such a customer, give `get_tenant_context()` an account in that customer's
+tenant (the customer account). The context tries the partner's sign-in first, and signs in
+with the customer account where Entra refuses it. A missing GDAP role is not such a refusal:
+Entra issues the token, and the service answers 403 (`ResourceError`), which does not fall
+back.
 
 ```python
 import asyncio
@@ -165,8 +174,8 @@ anyway:
 Every client chooses for itself, so a Graph client can use the partner account while an
 Exchange client in the same tenant uses the customer account. Requests that need the same
 partner sign-in at the same moment share one window. If the partner's window is closed or
-times out, or the partner sign-in fails, that client falls back to the customer account; the
-next client tries the partner again, with a new window if needed.
+times out, or Entra refuses the partner sign-in, that client falls back to the customer
+account; the next client tries the partner again, with a new window if needed.
 
 - **Only Entra's refusal falls back.** A network error, a server error (5xx) from Entra, and a
   local error such as `KeyringLocked`, `CacheEncryptionUnavailable`, `BrokerUnavailable` or
@@ -183,7 +192,9 @@ next client tries the partner again, with a new window if needed.
   partner's own windows call the partner context's.
 - `retry_partner=False`: once one client has signed in with the customer account, every later
   client of the context goes straight to it, and no more partner windows open.
-  `partner_error_for()` then gives those clients the first client's partner error.
+  `partner_error_for()` then gives those clients the first client's partner error. When the
+  first client reached the customer account through a `login()` option, it gives an error
+  saying the partner sign-in was not tried.
 - **Exchange and Security & Compliance** route a client on the partner account through the
   customer's system mailbox, and a client on the customer account through that account's own
   mailbox (`UPN:<username>`), as a context of the customer's own would.
@@ -193,8 +204,9 @@ next client tries the partner again, with a new window if needed.
   yet, the client raises `ConsentRequired` and doesn't fall back: a request through the
   partner a minute or so later succeeds.
 - **Silent requests choose nothing.** `granted_scopes()` asks through the account the client
-  uses, and through the partner account before the client's first token. It never signs
-  anyone in, and raises Entra's refusal without trying the customer account.
+  uses. Before the client's first token it asks the partner account, or the customer account
+  for a customer in another cloud. It never signs anyone in, and raises Entra's refusal
+  without trying another account.
 - `login(consent=True)`, `login(reauthenticate=True)` and `login(pick_account=True)` sign the
   customer account in and keep the client on it: the partner can't open a window in a
   customer tenant. On a client that already uses the partner account, they raise
@@ -252,9 +264,10 @@ never opens a window: the partner is never signed in, and the call never falls b
 where nobody is at the screen, or to decide yourself when and on which thread windows open.
 
 - If every client succeeds, every client uses the partner account, as without `silent`.
-- If any fails, the call raises the partner's error and chooses no account. The message of a
-  refusal says whether the partner's saved sign-in still works. Call `login_all()` again without
-  `silent` where windows may open; it tries the partner again and falls back as above.
+- If any fails, the call raises the partner's error and chooses no account. The message of an
+  `InteractionRequired` says whether the partner has a saved sign-in, and whether it still
+  works; other refusals are raised as they are. Call `login_all()` again without `silent`
+  where windows may open; it tries the partner again and falls back as above.
 - `silent=True` also works on a customer context without `username=`. On a context that may
   open a window itself, such as `partner`, it raises `ValueError`.
 

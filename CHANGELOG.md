@@ -16,11 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/tpm_entra_certificate.py` creates and manages app sign-in certificates on Linux,
   like `TPMEntraCertificate.ps1` on Windows, with the private key in the TPM or the keyring.
   Sign-in with a key in a Linux TPM is not supported yet.
-- `get_tenant_context(tenant, username=...)` falls back to an account in the customer's tenant
-  where GDAP doesn't reach it. Each client tries the partner's sign-in first, signing the
-  partner in again where that helps, and signs in with the customer account when Entra refuses
-  it. `username_for()` and `partner_error_for()` say which account a client uses and why, and
-  `login_all()` signs every client in with one account. See the GDAP docs.
+- `get_tenant_context(tenant, username=...)` signs in with that customer account where Entra
+  refuses the GDAP sign-in.
 
 ### Changed
 
