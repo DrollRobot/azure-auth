@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `AuthContext(username=...)` and `get_tenant_context(username=...)` no longer need a tenant
+  for a user sign-in: they find it from the username. `Tenant.lookup_user()` runs the same
+  lookup on its own. A personal Microsoft account address signs in at the personal-account
+  tenant.
 - The Windows certificate script is now `TPMEntraCertificate.ps1`, and also lists, exports and
   removes certificates. Run `TPMEntraCertificate.ps1 -New` where you ran
   `New-TPMEntraCertificate.ps1`.

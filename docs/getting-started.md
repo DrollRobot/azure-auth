@@ -21,8 +21,9 @@ uv add git+https://github.com/DrollRobot/azure-auth.git --tag v0.13.1
 
 You use two objects:
 
-- `AuthContext` signs in to Microsoft Entra ID and gets tokens. Its arguments say which
-  tenant to sign in to, and who signs in: a user, an app, or a managed identity.
+- `AuthContext` signs in to Microsoft Entra ID and gets tokens. Its arguments say who signs
+  in: a user, an app, or a managed identity. For a user, the username is enough: the context
+  finds the tenant from it. An app or a managed identity also needs the tenant.
 - A client calls one service, such as `GraphClient` for Microsoft Graph or `ExchangeClient`
   for Exchange Online. You pass it an `AuthContext`, and it gets its tokens from it.
 
@@ -31,7 +32,7 @@ Several clients can share one `AuthContext`.
 ```python
 from azure_auth import AuthContext, ExchangeClient, GraphClient
 
-auth = AuthContext("contoso.com", username="admin@contoso.com")
+auth = AuthContext(username="admin@contoso.com")
 graph = GraphClient(auth, scopes=["User.Read.All"])
 exchange = ExchangeClient(auth)
 ```
@@ -48,7 +49,7 @@ from azure_auth import AuthContext, GraphClient
 
 
 async def main() -> None:
-    auth = AuthContext("contoso.com", username="admin@contoso.com")
+    auth = AuthContext(username="admin@contoso.com")
     async with GraphClient(auth, scopes=["User.Read.All"]) as graph:
         users = await graph.get_all("/users", params={"$select": "displayName"})
     print(len(users))

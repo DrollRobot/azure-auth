@@ -153,6 +153,12 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+The customer tenant can be left out: `partner.get_tenant_context(username="admin@fabrikam.com")`
+finds it from the customer account's username, as `AuthContext(username=...)` does (see
+[Find the tenant from the username](clouds.md#find-the-tenant-from-the-username)). A personal
+Microsoft account as the customer account needs the customer tenant, because GDAP cannot reach
+the personal-account tenant: without it, `get_tenant_context()` raises `ValueError`.
+
 Each client chooses its account at its first token request, the moment it would sign in
 anyway:
 

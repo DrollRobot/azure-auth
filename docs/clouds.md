@@ -20,6 +20,46 @@ auth.tenant.region_sub_scope  # "GCC", "DODCON" (GCC High), "DOD", or None
 
 Error messages name the tenant by its domain when it is known, otherwise by its GUID.
 
+## Find the tenant from the username
+
+A user sign-in needs only the username. Without a tenant, the context finds the tenant from
+the username, with two requests that need no sign-in:
+
+1. The user lookup asks the same sign-in hosts as the tenant lookup for the username's realm.
+   The host of the account's own cloud answers with a domain that the tenant has verified, so
+   a user principal name in any of the tenant's domains works, and so does an address in an
+   unverified subdomain of one (`nobody@foo.contoso.com` gives `contoso.com`).
+2. The tenant lookup of that domain gives the tenant's GUID and cloud, as above.
+
+```python
+auth = AuthContext(username="admin@contoso.us")  # finds the GCC High tenant
+```
+
+Giving the tenant saves requests:
+
+| Given | Requests before sign-in |
+|---|---|
+| `username` only | the user lookup, then the tenant lookup |
+| `username` and a tenant GUID or domain name | the tenant lookup |
+| `username` and a `Tenant` you build | none |
+
+`Tenant.lookup_user()` runs both lookups without creating a context.
+
+### Personal Microsoft accounts
+
+For an address that Microsoft lists as a personal (consumer) domain, such as `gmail.com` or
+`outlook.com`, the user lookup says so. The context then signs in at Microsoft's
+personal-account tenant (`9188040d-6c67-4c5b-b112-36a304b66dad`), with no tenant lookup.
+
+The username cannot name any other tenant for a personal account. A personal account that
+works in a company's or a training tenant, where it was added as a guest, needs that tenant:
+`AuthContext("<tenant GUID>", username="someone@outlook.com")`.
+
+A personal account at a domain that a company's tenant has verified, and that Microsoft does
+not list as a consumer domain (`fastmail.com`), is sent to the company's tenant, and the
+sign-in fails there. Give its tenant: `Tenant("consumers", COMMERCIAL)` for the
+personal-account tenant itself.
+
 ## The clouds
 
 | Cloud | Constant | Name | Sign-in | Graph |
@@ -124,7 +164,7 @@ except NetworkError:
 
 | Error | Cause |
 |---|---|
-| `TenantNotFound` | No tenant has that id or domain name in any cloud. |
+| `TenantNotFound` | No tenant has that id or domain name in any cloud. Given only a username: no sign-in host knows the username's domain. Give the tenant. |
 | `AmbiguousTenant` | Each cloud has its own tenants, so one name can belong to different tenants in two clouds. Look it up in the cloud you mean (above). |
 | `NetworkError` | A host couldn't be reached, and the others didn't find the tenant. An unreachable host is skipped with a warning (logger `azure_auth.auth.tenant`), and the hosts that answered decide the result. |
 | `ValueError` | `common`, `organizations` and `consumers` name no single tenant. Build the `Tenant` yourself (above). |
