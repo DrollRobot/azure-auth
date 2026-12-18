@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 from collections.abc import Callable
@@ -12,7 +13,7 @@ import pytest
 import requests
 from msal import BrowserInteractionTimeoutError
 
-from azure_auth import AuthContext, Tenant
+from azure_auth import AuthContext, Tenant, sync
 from azure_auth.auth.errors import (
     AccountSelectionRequired,
     AuthError,
@@ -26,6 +27,7 @@ from azure_auth.auth.errors import (
     refused_by_entra,
     with_partner_error,
 )
+from azure_auth.clients import ArmClient
 from azure_auth.clouds import COMMERCIAL, US_GOV
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
 from azure_auth.errors import NetworkError
@@ -44,8 +46,11 @@ from tests.fallback_fakes import (
     CUSTOMER_USER,
     PARTNER_USER,
     Routes,
+    accounts_used,
     install,
     interactive_calls,
+    refusal,
+    refuse_the_partner,
 )
 
 pytestmark = pytest.mark.unit
@@ -341,19 +346,6 @@ def test_a_finished_sign_in_left_behind_is_not_waited_for(fake_msal: FakeMsal) -
 
 TENANT_GUID = tenant_guid(TENANT)
 GRAPH_SCOPE = "https://graph.microsoft.com/User.Read"
-
-
-def refusal(code: int, error: str = "invalid_grant") -> Result:
-    """Build Entra's refusal of a token request, with one AADSTS code.
-
-    Args:
-        code: The AADSTS code.
-        error: The OAuth error.
-
-    Returns:
-        The failed MSAL result.
-    """
-    return error_result(error, f"AADSTS{code}: refused.", error_codes=[code])
 
 
 def signed_in(call: Call) -> bool:
@@ -738,31 +730,6 @@ def customer_context(home: AuthContext | None = None, **settings: Any) -> AuthCo
     """
     home = home or partner_home()
     return home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, **settings)
-
-
-def accounts_used(fake_msal: FakeMsal) -> list[str]:
-    """List the account each MSAL call was made for, in order.
-
-    Args:
-        fake_msal: The fake ``msal`` module.
-
-    Returns:
-        The username of each call's account, or of its login hint for a sign-in.
-    """
-    return [
-        str(call.kwargs.get("account", {}).get("username") or call.kwargs.get("login_hint"))
-        for call in fake_msal.calls
-    ]
-
-
-def refuse_the_partner(routes: Routes) -> None:
-    """Have the customer tenant refuse the partner (AADSTS50020) while its home still works.
-
-    Args:
-        routes: The scripts.
-    """
-    routes.partner_here = lambda call: refusal(50020)
-    routes.partner_home = lambda call: token_result("home-token")
 
 
 @pytest.mark.parametrize(
@@ -1240,3 +1207,73 @@ async def test_the_async_view_answers_the_same(fake_msal: FakeMsal, routes: Rout
     assert aio.username_for("app") == CUSTOMER_USER
     assert aio.partner_error_for("app") is aio.sync.partner_error_for("app")
     assert aio.partner_error_for("app") is not None
+
+
+# ---------------------------------------------------------------- clients starting at once
+
+
+def partner_signs_in_once(routes: Routes, waiters: Callable[[int], None], count: int) -> None:
+    """Script a partner without a sign-in, whose one window stays open until others wait for it.
+
+    Args:
+        routes: The scripts.
+        waiters: The wait for threads waiting on a shared sign-in.
+        count: How many other requests must wait before the window returns.
+    """
+    signed_in_at_home: list[bool] = []
+
+    def sign_in(call: Call) -> Result:
+        """Keep the window open until the others wait, then sign the partner in."""
+        waiters(count)
+        signed_in_at_home.append(True)
+        return token_result("home-token")
+
+    routes.sign_in = sign_in
+    routes.partner_here = lambda call: token_result("partner-token") if signed_in_at_home else None
+
+
+def test_sync_clients_starting_at_once_share_one_partner_window(
+    fake_msal: FakeMsal, routes: Routes, waiters: Callable[[int], None]
+) -> None:
+    """Two clients on two threads need the partner signed in: one window serves both."""
+    partner_signs_in_once(routes, waiters, 1)
+    auth = customer_context()
+    clients = [sync.ArmClient(auth), sync.ArmClient(auth)]
+    pending = list(clients)
+
+    run_threads(2, lambda: pending.pop().login())
+
+    assert fake_msal.methods().count("interactive") == 1
+    assert [auth.username_for(client) for client in clients] == [PARTNER_USER, PARTNER_USER]
+
+
+@pytest.mark.anyio
+async def test_async_clients_starting_at_once_share_one_partner_window(
+    fake_msal: FakeMsal, routes: Routes, waiters: Callable[[int], None]
+) -> None:
+    """Two clients' first requests at once, on one event loop: one window serves both."""
+    partner_signs_in_once(routes, waiters, 1)
+    auth = customer_context()
+    first, second = ArmClient(auth), ArmClient(auth)
+
+    await asyncio.wait_for(asyncio.gather(first.login(), second.login()), WAIT)
+
+    assert fake_msal.methods().count("interactive") == 1
+    assert auth.username_for(first) == auth.username_for(second) == PARTNER_USER
+
+
+@pytest.mark.anyio
+async def test_one_client_requesting_twice_at_once_chooses_once(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The second request waits for the first one's choice and asks the partner nothing."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context()
+    arm = ArmClient(auth)
+
+    tokens = await asyncio.gather(arm._token(), arm._token())
+
+    assert [token.token for token in tokens] == ["customer-token", "customer-token"]
+    assert accounts_used(fake_msal) == [PARTNER_USER, PARTNER_USER, CUSTOMER_USER]
+    assert auth.username_for(arm) == CUSTOMER_USER

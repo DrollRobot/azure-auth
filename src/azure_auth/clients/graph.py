@@ -173,7 +173,7 @@ class GraphClient(ResourceClient):
 
         Without ``pick_account``, ``reauthenticate`` or ``consent`` this is the first request's
         token, so the check of what the tenant has granted (see :meth:`granted_scopes`) runs
-        here too.
+        here too. On a context with ``username=``, see :meth:`ResourceClient.login`.
 
         Args:
             pick_account: Show the account picker, even when a cached token or account
@@ -186,7 +186,9 @@ class GraphClient(ResourceClient):
             fresh: After the sign-in and the check, ask Entra for a new token when a cached
                 one answered; see :meth:`ResourceClient.login`.
         """
-        if pick_account or reauthenticate or consent:
+        # On a context with username=, the base class gets the first token through _token()
+        # too, choosing this client's account, and proves the account chosen.
+        if pick_account or reauthenticate or consent or self._auth._choices is not None:
             await super().login(
                 pick_account=pick_account,
                 reauthenticate=reauthenticate,

@@ -9,6 +9,7 @@ import binascii
 import datetime
 import email.utils
 import re
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from types import TracebackType
@@ -18,6 +19,7 @@ import httpx2
 from azure.core.credentials import AccessTokenInfo
 
 from azure_auth.auth.context import AuthContext
+from azure_auth.auth.errors import AuthError, ConsentRequired, refused_by_entra, with_partner_error
 from azure_auth.clients.errors import ResourceError
 from azure_auth.errors import network_error
 
@@ -137,6 +139,8 @@ class ResourceClient:
         self._max_retries = max_retries
         self._max_retry_wait = max_retry_wait
         self._http = httpx2.Client(timeout=timeout, transport=transport)
+        # Held while this client chooses its account, on a context with a customer account.
+        self._choosing = threading.Lock()
 
     # ------------------------------------------------------------------ configuration
 
@@ -234,6 +238,13 @@ class ResourceClient:
     ) -> None:
         """Sign in now instead of at the first request.
 
+        On a context from :meth:`~azure_auth.AuthContext.get_tenant_context` with
+        ``username=``, a login without ``pick_account``, ``reauthenticate`` or ``consent`` is
+        this client's first token, and chooses its account as the first request would.
+        ``pick_account``, ``reauthenticate`` and ``consent`` open a window in the customer
+        tenant, which only the customer account can, so they sign the customer account in and
+        keep this client on it. ``fresh`` proves the account the client uses.
+
         Args:
             pick_account: Show the account picker, even when a cached token or account
                 exists or the broker or browser could sign in by itself. Someone other than
@@ -258,16 +269,68 @@ class ResourceClient:
                 context that may prompt opens the sign-in window if Entra refuses; one from
                 :meth:`~azure_auth.AuthContext.get_tenant_context` raises the refusal. For
                 checking sign-ins ahead of the work, when the token is used later.
+
+        Raises:
+            ValueError: If more than one of ``pick_account``, ``reauthenticate`` and
+                ``consent`` is set, or one is set for a client that uses the partner account
+                in a context with ``username=``, which it would switch.
         """
-        self._credential.login(
-            client_id=self._client_id,
-            scopes=self._scopes,
-            pick_account=pick_account,
-            reauthenticate=reauthenticate,
-            consent=consent,
-        )
-        if fresh and not self._auth._issued_by_entra(self._scopes, self._client_id):
+        choices = self._auth._choices
+        if choices is None:
+            self._credential.login(
+                client_id=self._client_id,
+                scopes=self._scopes,
+                pick_account=pick_account,
+                reauthenticate=reauthenticate,
+                consent=consent,
+            )
+        elif pick_account or reauthenticate or consent:
+            with self._choosing:
+                chosen = choices.context_for(self)
+                if chosen is not None and chosen is not choices.customer:
+                    raise ValueError(
+                        "This client uses the partner account; pick_account, reauthenticate "
+                        f"and consent sign in the customer account {choices.customer.username}, "
+                        "and would switch it."
+                    )
+                auth = choices.customer
+                auth.login(
+                    client_id=self._client_id,
+                    scopes=self._scopes,
+                    pick_account=pick_account,
+                    reauthenticate=reauthenticate,
+                    consent=consent,
+                )
+                if chosen is None:
+                    choices.choose(self, auth, choices.skipped)
+        else:
+            chosen = choices.context_for(self)
+            self._token()
+            if chosen is None and isinstance(choices.error_for(self), ConsentRequired):
+                # The fallback has just signed the customer in on the consent screen. Entra
+                # issued that token, and can refuse a refresh for a second or two after it.
+                return
+        used = self._auth._context_for(self)
+        if fresh and not used._issued_by_entra(self._scopes, self._client_id):
             self._token(force_refresh=True)
+
+    def _login_through(self, auth: AuthContext, *, consent: bool = False) -> None:
+        """Get a token from Entra through one account, as ``login(fresh=True)`` does.
+
+        No account is chosen for this client: the caller decides which account it keeps.
+
+        Args:
+            auth: The context to sign in through: the partner view or the customer account's
+                context of a context with ``username=``.
+            consent: Open Entra's consent screen for this client's scopes first. Its token
+                comes from Entra, so nothing more is asked.
+        """
+        if consent:
+            auth.login(client_id=self._client_id, scopes=self._scopes, consent=True)
+        else:
+            self._token_from(auth)
+        if not auth._issued_by_entra(self._scopes, self._client_id):
+            self._token_from(auth, force_refresh=True)
 
     def close(self) -> None:
         """Close the underlying HTTP connections."""
@@ -298,16 +361,106 @@ class ResourceClient:
         The one place every token this client needs comes through, so a subclass can add
         behaviour around it; :class:`~azure_auth._sync.graph.GraphClient` does.
 
+        On a context from :meth:`~azure_auth.AuthContext.get_tenant_context` with
+        ``username=``, the first token chooses the account this client keeps for its life.
+        The partner sign-in is tried first, signing the partner in again at the partner tenant
+        where that helps. When Entra refuses it, the customer account signs in, on Entra's
+        consent screen when consent was missing. Any other error is raised and chooses
+        nothing. Each client chooses for itself, one request at a time.
+
         Args:
             claims: Claims challenge to satisfy, as a JSON string.
             force_refresh: Skip cached access tokens.
 
         Returns:
             The token with its expiry time and type.
+
+        Raises:
+            AuthError: A partner error that is not Entra's refusal, such as a local error or a
+                5xx; a later refusal of the account chosen; or the customer's error, carrying
+                the partner's (:attr:`~azure_auth.AuthError.partner_error`).
+            NetworkError: If Entra ID could not be reached.
         """
-        return self._credential.acquire_token(
+        choices = self._auth._choices
+        if choices is None:
+            return self._token_from(self._auth, claims=claims, force_refresh=force_refresh)
+        chosen = choices.context_for(self)
+        if chosen is not None:
+            return self._token_from(chosen, claims=claims, force_refresh=force_refresh)
+        with self._choosing:
+            chosen = choices.context_for(self)
+            if chosen is not None:  # chosen by another request of this client meanwhile
+                return self._token_from(chosen, claims=claims, force_refresh=force_refresh)
+            partner_error = choices.straight_to_customer()
+            if partner_error is None:
+                # Without a partner view, skipped is set, and straight_to_customer() returned it.
+                partner = choices.partner
+                assert partner is not None  # noqa: S101
+                try:
+                    token = self._token_from(partner, claims=claims, force_refresh=force_refresh)
+                except AuthError as exc:
+                    if not refused_by_entra(exc):
+                        raise
+                    partner_error = exc
+                else:
+                    choices.choose(self, partner, None)
+                    return token
+            return self._customer_token(partner_error, claims=claims, force_refresh=force_refresh)
+
+    def _token_from(
+        self, auth: AuthContext, *, claims: str | None = None, force_refresh: bool = False
+    ) -> AccessTokenInfo:
+        """Acquire this client's token through one context, choosing no account.
+
+        Args:
+            auth: The context: this client's own, or on a context with ``username=`` one of
+                its accounts.
+            claims: Claims challenge to satisfy, as a JSON string.
+            force_refresh: Skip cached access tokens.
+
+        Returns:
+            The token with its expiry time and type.
+        """
+        return auth.acquire_token(
             self._scopes, client_id=self._client_id, claims=claims, force_refresh=force_refresh
         )
+
+    def _customer_token(
+        self, error: AuthError, *, claims: str | None, force_refresh: bool
+    ) -> AccessTokenInfo:
+        """Sign the customer account in for this client, after the partner's error.
+
+        A customer window opened here is preceded by the partner's error at INFO. When that
+        error is :class:`ConsentRequired`, the customer account signs in on Entra's consent
+        screen first, so an administrator can consent for the whole tenant. On success, this
+        client keeps the customer account.
+
+        Args:
+            error: The partner's error, or the reason the partner sign-in was not tried.
+            claims: Claims challenge to satisfy, as a JSON string.
+            force_refresh: Skip cached access tokens.
+
+        Returns:
+            The token with its expiry time and type.
+
+        Raises:
+            AuthError: The customer's error, carrying ``error``
+                (:attr:`~azure_auth.AuthError.partner_error`).
+            NetworkError: If Entra ID could not be reached.
+        """
+        choices = self._auth._choices
+        assert choices is not None  # noqa: S101 (only called on a context with choices)
+        auth = choices.customer
+        with choices.announce(error):
+            try:
+                if isinstance(error, ConsentRequired):
+                    auth.login(client_id=self._client_id, scopes=self._scopes, consent=True)
+                token = self._token_from(auth, claims=claims, force_refresh=force_refresh)
+            except AuthError as exc:
+                with_partner_error(exc, error, tried=error is not choices.skipped)
+                raise
+        choices.choose(self, auth, error)
+        return token
 
     def _url(self, url: str) -> httpx2.URL:
         """Resolve a request URL and make sure the token may be sent to it.

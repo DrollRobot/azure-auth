@@ -192,18 +192,22 @@ class InvokeCommandClient(ResourceClient):
 
         The service wants the GUID. It is read from the ``tid`` claim of the access token,
         which names the tenant the token is really for; the context's own GUID stands in
-        when the token cannot be decoded.
+        when the token cannot be decoded. The token is this client's own (:meth:`_token`), so
+        on a context with ``username=`` it chooses this client's account.
 
         Returns:
             The tenant GUID.
         """
         if self._tenant_guid is None:
-            token = self._credential.acquire_token(self._scopes, client_id=self._client_id)
+            token = self._token()
             self._tenant_guid = tenant_id_from_token(token.token) or self._auth.tenant.guid
         return self._tenant_guid
 
     def _anchor(self, tenant: str) -> str:
         """Build the ``X-AnchorMailbox`` routing header.
+
+        On a context with ``username=``, the account this client uses decides: the partner
+        account routes through the system mailbox, the customer account names itself.
 
         Args:
             tenant: Tenant GUID.
@@ -214,9 +218,10 @@ class InvokeCommandClient(ResourceClient):
         """
         if self._anchor_mailbox:
             return self._anchor_mailbox
-        if self._auth.is_app_flow or self._auth.home is not self._auth:
+        used = self._auth._context_for(self)
+        if used.is_app_flow or used.home is not used:
             return f"APP:{SYSTEM_MAILBOX}@{tenant}"
-        return f"UPN:{self._auth.username}"
+        return f"UPN:{used.username}"
 
     def _send(
         self,

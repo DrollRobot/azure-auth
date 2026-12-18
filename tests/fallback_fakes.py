@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from tests.fakes import Call, FakeMsal, Result, tenant_guid, token_result
+from tests.fakes import Call, FakeMsal, Result, error_result, tenant_guid, token_result
 
 PARTNER_USER = "admin@partner.com"
 CUSTOMER_USER = "admin@fabrikam.com"
@@ -118,4 +118,42 @@ def interactive_calls(fake_msal: FakeMsal) -> list[tuple[str, str | None]]:
         (_guid_of(call), call.kwargs.get("prompt"))
         for call in fake_msal.calls
         if call.method in ("interactive", "initiate_auth_code_flow")
+    ]
+
+
+def refusal(code: int, error: str = "invalid_grant") -> Result:
+    """Build Entra's refusal of a token request, with one AADSTS code.
+
+    Args:
+        code: The AADSTS code.
+        error: The OAuth error.
+
+    Returns:
+        The failed MSAL result.
+    """
+    return error_result(error, f"AADSTS{code}: refused.", error_codes=[code])
+
+
+def refuse_the_partner(routes: Routes) -> None:
+    """Have the customer tenant refuse the partner (AADSTS50020) while its home still works.
+
+    Args:
+        routes: The scripts.
+    """
+    routes.partner_here = lambda call: refusal(50020)
+    routes.partner_home = lambda call: token_result("home-token")
+
+
+def accounts_used(fake_msal: FakeMsal) -> list[str]:
+    """List the account each MSAL call was made for, in order.
+
+    Args:
+        fake_msal: The fake ``msal`` module.
+
+    Returns:
+        The username of each call's account, or of its login hint for a sign-in.
+    """
+    return [
+        str(call.kwargs.get("account", {}).get("username") or call.kwargs.get("login_hint"))
+        for call in fake_msal.calls
     ]

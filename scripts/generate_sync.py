@@ -64,6 +64,7 @@ MIRRORS = (
             "test_invoke_command",
             "test_exchange",
             "test_keyvault_client",
+            "test_fallback_clients",
         ),
         package_docstring="Generated tests for the blocking clients.",
     ),
@@ -93,6 +94,7 @@ SUBSTITUTIONS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         # names
         (r"\bauth\.aio\b", "auth"),
         (r"\basyncio\.sleep\b", "time.sleep"),
+        (r"\basyncio\.Lock\b", "threading.Lock"),
         (r"\bAsyncClient\b", "Client"),
         (r"\bAsyncBaseTransport\b", "BaseTransport"),
         (r"\bAsyncIterator\b", "Iterator"),
@@ -129,7 +131,13 @@ def transform(origin: str, source: str) -> str:
                 continue
             seen_time = True
         kept.append(line)
-    return HEADER.format(source=origin) + "".join(kept)
+    text = "".join(kept)
+    # ``asyncio.Lock`` became ``threading.Lock``; import ``threading`` before the first import
+    # after ``from __future__``. Ruff sorts the imports afterwards.
+    if re.search(r"\bthreading\.", text) and not re.search(r"^import threading$", text, re.M):
+        first_import = re.compile(r"^(?=import |from (?!__future__ ))", re.M)
+        text = first_import.sub("import threading\n", text, count=1)
+    return HEADER.format(source=origin) + text
 
 
 def generate(mirror: Mirror, target: Path) -> None:
