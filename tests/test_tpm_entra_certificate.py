@@ -472,7 +472,7 @@ def test_the_software_provider_keeps_a_pfx_in_the_keyring_and_only_the_cer_on_di
     assert key.key_size == 2048
     assert sha1(certificate) == info["Thumbprint"]
     assert info["Provider"] == "software"
-    files = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
+    files = sorted(path.relative_to(tmp_path).as_posix() for path in tmp_path.rglob("*"))
     assert files == ["work", "work/my-app.cer"]
     assert openssl.calls == []
     assert f"service 'entra-certificate', username '{info['Thumbprint']}'" in err
