@@ -12,6 +12,12 @@ configuration, by GUID or domain name. It gives the tenant's GUID and cloud. It 
 window, so the package sends it to several clouds at the same time.
 _Avoid_: sign-in request, discovery
 
+**User lookup**:
+An unauthenticated request to a cloud's sign-in host, `/common/userrealm/<username>`. It gives a
+domain that the account's tenant has verified, and whether the address is a personal Microsoft
+account. The package runs a tenant lookup of that domain to find the tenant.
+_Avoid_: realm discovery, home realm discovery
+
 **Interactive sign-in**:
 A sign-in where the person enters their credentials, in a browser window or a broker prompt.
 It goes to one cloud's sign-in host.

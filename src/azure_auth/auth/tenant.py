@@ -36,6 +36,25 @@ The hosts are asked at the same time, so a lookup takes as long as the slowest a
 host that cannot be reached (a network that blocks it, or a timeout) is skipped with a
 warning, and the lookup answers from the hosts that did. A caller that knows a cloud is out
 of the question can leave its host out, with ``clouds=``, and save even that wait.
+
+The user lookup finds the tenant from a username. ``https://<login host>/common/userrealm/
+<username>?api-version=2.1`` answers, for any username and without signing in, with a domain
+that the account's tenant has verified (``DomainName``) and whether the address is a personal
+Microsoft account (``ConsumerDomain``). Microsoft does not document this endpoint; MSAL calls
+it internally. Measured 2026-12-18:
+
+* Every host answers for every username, and each reply names the same domain. A host that
+  does not know the domain answers ``"NameSpaceType": "Unknown"``: the China host does for a
+  US government account.
+* For a user principal name, ``DomainName`` is the text after the ``@``. For an address in an
+  unverified subdomain it is the verified parent: ``nobody@foo.microsoft.com`` gives
+  ``microsoft.com``, whose tenant lookup finds the tenant where ``foo.microsoft.com`` does not.
+* For a personal address (``gmail.com``, ``outlook.com``) it gives ``live.com`` and
+  ``"ConsumerDomain": true``. A personal account signs in at the personal-account tenant
+  (:data:`PERSONAL_ACCOUNT_TENANT`), not at the tenant a lookup of ``live.com`` finds.
+
+The user lookup asks the same sign-in hosts as the tenant lookup, at the same time, and takes
+the first reply that names a domain, without waiting for the other hosts.
 """
 
 from __future__ import annotations
@@ -44,7 +63,7 @@ import logging
 import re
 import uuid
 from collections.abc import Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -59,6 +78,12 @@ _LOGGER = logging.getLogger(__name__)
 
 # Tenant ids and domain names; anything else would change the URL's path.
 _TENANT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+# The part of a username before the "@": any character that keeps the URL's path as it is.
+_LOCAL_PART_PATTERN = re.compile(r"[^\s/?#%\\@]+")
+
+# Microsoft's tenant for personal Microsoft accounts, the one the "consumers" address names.
+PERSONAL_ACCOUNT_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
 # Authorities that name no single tenant, so they have no GUID and nothing to look up.
 MULTI_TENANT_AUTHORITIES = frozenset({"common", "organizations", "consumers"})
@@ -348,6 +373,211 @@ class Tenant:
                 candidates=tenants,
             )
         return tenants[0]
+
+    @classmethod
+    def lookup_user(
+        cls,
+        username: str,
+        cloud: Cloud | None = None,
+        *,
+        clouds: Iterable[Cloud | str] | None = None,
+        timeout: float = 30.0,
+        transport: httpx2.BaseTransport | None = None,
+    ) -> Tenant:
+        """Look up the tenant of an account by its username, without signing in.
+
+        Runs the user lookup (:func:`look_up_user_realm`), which gives a domain the account's
+        tenant has verified, then the tenant lookup of that domain (:meth:`lookup`), with the
+        same ``cloud`` and ``clouds``. For a personal Microsoft account, the user lookup says
+        so, and the tenant is the personal-account tenant (:data:`PERSONAL_ACCOUNT_TENANT`, in
+        the commercial cloud), with no tenant lookup.
+
+        A personal account at a domain that a company's tenant has verified, and that
+        Microsoft does not list as a consumer domain, is given the company's tenant: nothing
+        tells the two apart before sign-in. Give such an account's tenant by hand, for example
+        ``Tenant("consumers", COMMERCIAL)``.
+
+        Example:
+            >>> Tenant.lookup_user("admin@contoso.com").cloud.name  # doctest: +SKIP
+            'Commercial'
+
+        Args:
+            username: The account's user principal name or email address.
+            cloud: The cloud to find the tenant in; see :meth:`lookup`.
+            clouds: The clouds whose sign-in hosts both lookups ask; see :meth:`lookup`.
+            timeout: Timeout for each request, in seconds.
+            transport: Custom ``httpx2`` transport, mainly for tests.
+
+        Returns:
+            The tenant, with ``domain`` set to the domain the user lookup gave, except for the
+            personal-account tenant.
+
+        Raises:
+            ValueError: If ``username`` is not a username, or ``clouds`` is empty or names a
+                cloud that is not a known one.
+            TenantNotFound: If no sign-in host knows the username's domain, or no tenant has
+                the domain the user lookup gave.
+            AmbiguousTenant: See :meth:`lookup`.
+            NetworkError: If either lookup finds nothing and a sign-in host that might have
+                answered could not be reached.
+            AuthError: If a sign-in host answers something unexpected.
+        """
+        realm = look_up_user_realm(
+            username, cloud, clouds=clouds, timeout=timeout, transport=transport
+        )
+        if realm.consumer:
+            return cls(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
+        return cls.lookup(realm.domain, cloud, clouds=clouds, timeout=timeout, transport=transport)
+
+
+@dataclass(frozen=True)
+class UserRealm:
+    """What the user lookup says about a username's domain.
+
+    Attributes:
+        domain: A domain that the account's tenant has verified, in lower case. For a personal
+            Microsoft account, the domain of Microsoft's personal-account service.
+        consumer: Whether the address is a personal Microsoft account's
+            (``"ConsumerDomain": true``).
+    """
+
+    domain: str
+    consumer: bool
+
+
+def look_up_user_realm(
+    username: str,
+    cloud: Cloud | None = None,
+    *,
+    clouds: Iterable[Cloud | str] | None = None,
+    timeout: float = 30.0,
+    transport: httpx2.BaseTransport | None = None,
+) -> UserRealm:
+    """Ask the sign-in hosts which domain a username belongs to, without signing in.
+
+    Sends ``/common/userrealm/<username>`` to the sign-in hosts the tenant lookup would ask
+    (:meth:`Tenant.lookup` with the same ``cloud`` and ``clouds``), all at once, and returns the
+    first reply that names a domain. It does not wait for the other hosts. A host that cannot be
+    reached is skipped with a warning (logger ``azure_auth.auth.tenant``) that names the
+    username's domain, not the username.
+
+    Args:
+        username: The account's user principal name or email address.
+        cloud: The cloud the tenant lookup will look in, or ``None``; see :meth:`Tenant.lookup`.
+        clouds: The clouds whose sign-in hosts are asked; commercial and US government by
+            default.
+        timeout: Timeout for each request, in seconds.
+        transport: Custom ``httpx2`` transport, mainly for tests.
+
+    Returns:
+        The domain, and whether the address is a personal account's.
+
+    Raises:
+        ValueError: If ``username`` is not one name, an ``@`` and a domain name, or ``clouds``
+            is empty or names a cloud that is not a known one.
+        TenantNotFound: If every host that answered does not know the username's domain.
+        NetworkError: If no host named a domain and one could not be reached.
+        AuthError: If no host named a domain and one answered something unexpected.
+    """
+    local, at, domain = username.rpartition("@")
+    if not (at and _LOCAL_PART_PATTERN.fullmatch(local) and _TENANT_PATTERN.fullmatch(domain)):
+        raise ValueError(f"Not a username (a name, an @ and a domain name): {username!r}")
+    asked = _lookup_clouds(clouds, cloud)
+    unexpected: list[str] = []
+    unreached: dict[Cloud, httpx2.TransportError] = {}
+    # Not a "with" block: leaving one waits for every request, and a host that does not
+    # answer would hold the sign-in up to the timeout.
+    pool = ThreadPoolExecutor(len(asked), thread_name_prefix="user-lookup")
+    try:
+        answers: dict[Future[dict[str, Any] | None], Cloud] = {
+            pool.submit(_fetch_realm, known, username, timeout, transport): known for known in asked
+        }
+        for answer in as_completed(answers):
+            known = answers[answer]
+            try:
+                reply = answer.result()
+            except httpx2.TransportError as error:
+                _LOGGER.warning(
+                    "The %s sign-in host did not answer the user lookup for a user in %s "
+                    "(%s: %s); going on without it",
+                    known.name,
+                    domain.lower(),
+                    type(error).__name__,
+                    error,
+                )
+                unreached[known] = error
+                continue
+            except AuthError as error:
+                unexpected.append(str(error))
+                continue
+            if reply is not None:
+                return UserRealm(
+                    domain=str(reply["DomainName"]).lower(),
+                    consumer=reply.get("ConsumerDomain") is True,
+                )
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    where = _describe(asked)
+    if unexpected:
+        raise AuthError(
+            f"The user lookup of {username!r} got an answer it cannot use: "
+            f"{'; '.join(unexpected)}. Give tenant= to sign in."
+        )
+    if unreached:
+        silent = "; ".join(
+            f"{c.name} ({urlsplit(c.authority_host).hostname}): {e}" for c, e in unreached.items()
+        )
+        raise NetworkError(
+            f"No tenant was found for {username!r} in {where} by the sign-in hosts that "
+            f"answered, and the rest could not be reached: {silent}. Give tenant= to sign in."
+        ) from next(reversed(unreached.values()))
+    raise TenantNotFound(
+        f"No tenant was found for {username!r} in {where}; give tenant= to sign in",
+        name=username,
+    )
+
+
+def _fetch_realm(
+    cloud: Cloud,
+    username: str,
+    timeout: float,
+    transport: httpx2.BaseTransport | None,
+) -> dict[str, Any] | None:
+    """Ask one cloud's sign-in host for a username's realm.
+
+    Each request has its own client: the lookup returns before slower requests end, and a
+    shared client would be closed under them.
+
+    Args:
+        cloud: The cloud whose sign-in host is asked.
+        username: The username.
+        timeout: Timeout for the request, in seconds.
+        transport: Custom ``httpx2`` transport, or ``None``.
+
+    Returns:
+        The reply when it names a domain; ``None`` when the host does not know the domain.
+
+    Raises:
+        AuthError: If the host answers anything but a realm.
+        httpx2.TransportError: If the host cannot be reached or does not answer in time.
+    """
+    url = f"{cloud.authority_host.rstrip('/')}/common/userrealm/{username}"
+    with httpx2.Client(timeout=timeout, transport=transport) as client:
+        try:
+            response = client.get(url, params={"api-version": "2.1"})
+        except httpx2.DecodingError as exc:
+            raise AuthError(f"{cloud.name} answered a body that cannot be decoded: {exc}") from exc
+    try:
+        reply = response.json() if response.status_code == httpx2.codes.OK else None
+    except ValueError:
+        reply = None
+    if not isinstance(reply, dict):
+        raise AuthError(f"{cloud.name} answered {response.status_code}: {response.text[:300]!r}")
+    if reply.get("NameSpaceType") == "Unknown":
+        return None
+    if not isinstance(reply.get("DomainName"), str) or not reply["DomainName"]:
+        raise AuthError(f"{cloud.name} answered a realm with no domain: {response.text[:300]!r}")
+    return reply
 
 
 def _lookup_clouds(clouds: Iterable[Cloud | str] | None, cloud: Cloud | None) -> tuple[Cloud, ...]:

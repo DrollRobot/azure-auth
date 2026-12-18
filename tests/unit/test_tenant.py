@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx2
 import pytest
 
 from azure_auth import AmbiguousTenant, AuthError, NetworkError, Tenant, TenantNotFound
+from azure_auth.auth.tenant import PERSONAL_ACCOUNT_TENANT, UserRealm, look_up_user_realm
 from azure_auth.clouds import CHINA, COMMERCIAL, US_GOV, US_GOV_DOD, Cloud
 from tests.fake_http import Recorder, ok
 
@@ -440,3 +443,222 @@ def test_a_tenant_is_named_by_its_domain_when_known() -> None:
 def test_a_tenant_built_by_hand_has_no_region() -> None:
     tenant = Tenant(COMMERCIAL_ID, COMMERCIAL)
     assert (tenant.oidc, tenant.region_scope, tenant.region_sub_scope) == (None, None, None)
+
+
+# ---------------------------------------------------------------------------- user lookup
+
+# Replies cut down from real ones fetched on 2026-12-18.
+MANAGED = {
+    "NameSpaceType": "Managed",
+    "DomainName": "contoso.com",
+    "cloud_instance_name": "microsoftonline.com",
+}
+UNKNOWN = {"NameSpaceType": "Unknown", "cloud_instance_name": "microsoftonline.com"}
+CONSUMER = {
+    "NameSpaceType": "Federated",
+    "DomainName": "live.com",
+    "ConsumerDomain": True,
+    "cloud_instance_name": "microsoftonline.com",
+}
+REALM_PATH = "/common/userrealm/"
+
+
+def realm_by_host(
+    answers: dict[str, dict[str, Any] | httpx2.Response | Exception | Callable[[], Any]],
+    oidc: dict[str, Any] | None = None,
+) -> Recorder:
+    """Answer the user lookup per sign-in host, and the tenant lookup with ``oidc``.
+
+    A dict is a 200 reply, a response is sent as it is, an exception is raised as the
+    transport would, and a function is called first and its result answered the same way.
+    """
+
+    def answer(value: Any) -> httpx2.Response:
+        if callable(value) and not isinstance(value, httpx2.Response):
+            value = value()
+        if isinstance(value, Exception):
+            raise value
+        if isinstance(value, httpx2.Response):
+            return value
+        return ok(value)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path.startswith(REALM_PATH):
+            return answer(answers[request.url.host])
+        return ok(oidc) if oidc is not None else ok(NOT_FOUND, status=400)
+
+    return Recorder(handler)
+
+
+def test_the_user_lookup_asks_the_default_hosts_for_the_username() -> None:
+    recorder = realm_by_host({COM: MANAGED, US: MANAGED})
+
+    realm = look_up_user_realm("admin@contoso.com", transport=recorder.transport)
+
+    assert realm == UserRealm(domain="contoso.com", consumer=False)
+    assert {request.url.host for request in recorder.requests} <= {COM, US}
+    for request in recorder.requests:
+        assert request.url.path == "/common/userrealm/admin@contoso.com"
+        assert request.url.params["api-version"] == "2.1"
+
+
+@pytest.mark.regression
+def test_the_user_lookup_does_not_ask_the_china_host_unless_china_is_named() -> None:
+    # Many networks cannot reach the China host.
+    recorder = realm_by_host({COM: MANAGED, US: MANAGED, CN: SILENT})
+    look_up_user_realm("admin@contoso.com", transport=recorder.transport)
+    look_up_user_realm("admin@contoso.com", COMMERCIAL, transport=recorder.transport)
+    assert CN not in {request.url.host for request in recorder.requests}
+
+
+def test_the_user_lookup_asks_only_the_chosen_clouds() -> None:
+    recorder = realm_by_host({COM: SILENT, US: SILENT, CN: MANAGED})
+    look_up_user_realm("admin@contoso.cn", clouds=[CHINA], transport=recorder.transport)
+    assert [request.url.host for request in recorder.requests] == [CN]
+
+
+def test_the_domain_is_the_one_the_reply_names() -> None:
+    # An unverified subdomain: the reply names the verified parent domain.
+    reply = {**MANAGED, "DomainName": "microsoft.com"}
+    recorder = realm_by_host({COM: reply, US: reply})
+    realm = look_up_user_realm("nobody@foo.microsoft.com", transport=recorder.transport)
+    assert realm.domain == "microsoft.com"
+
+
+def test_a_mixed_case_username_gives_a_lower_case_domain() -> None:
+    reply = {**MANAGED, "DomainName": "Contoso.com"}
+    recorder = realm_by_host({COM: reply, US: reply})
+    assert look_up_user_realm("Admin@Contoso.COM", transport=recorder.transport).domain == (
+        "contoso.com"
+    )
+
+
+def test_a_consumer_reply_is_marked_consumer() -> None:
+    recorder = realm_by_host({COM: CONSUMER, US: CONSUMER})
+    realm = look_up_user_realm("someone@gmail.com", transport=recorder.transport)
+    assert realm == UserRealm(domain="live.com", consumer=True)
+
+
+def test_an_unknown_reply_does_not_win_over_a_complete_one() -> None:
+    commercial_answered = threading.Event()
+
+    def commercial() -> dict[str, Any]:
+        commercial_answered.set()
+        return UNKNOWN
+
+    def us_gov() -> dict[str, Any]:
+        assert commercial_answered.wait(timeout=5)
+        return MANAGED
+
+    recorder = realm_by_host({COM: commercial, US: us_gov})
+    assert look_up_user_realm("admin@contoso.com", transport=recorder.transport).domain == (
+        "contoso.com"
+    )
+
+
+def test_a_complete_reply_does_not_wait_for_a_host_that_has_not_answered() -> None:
+    release = threading.Event()
+
+    def us_gov() -> dict[str, Any]:
+        release.wait(timeout=10)
+        return MANAGED
+
+    recorder = realm_by_host({COM: MANAGED, US: us_gov})
+    try:
+        started = time.monotonic()
+        realm = look_up_user_realm("admin@contoso.com", transport=recorder.transport)
+        assert time.monotonic() - started < 5
+        assert realm.domain == "contoso.com"
+    finally:
+        release.set()
+
+
+def test_no_complete_reply_is_tenant_not_found() -> None:
+    recorder = realm_by_host({COM: UNKNOWN, US: UNKNOWN})
+    with pytest.raises(TenantNotFound, match=r"'admin@contoso\.com'.*tenant=") as caught:
+        look_up_user_realm("admin@contoso.com", transport=recorder.transport)
+    assert caught.value.name == "admin@contoso.com"
+
+
+def test_no_complete_reply_and_a_host_unreached_is_a_network_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recorder = realm_by_host({COM: UNKNOWN, US: SILENT})
+
+    with (
+        caplog.at_level(logging.WARNING, logger="azure_auth.auth.tenant"),
+        pytest.raises(NetworkError, match="tenant=") as caught,
+    ):
+        look_up_user_realm("admin@contoso.com", transport=recorder.transport)
+
+    assert not isinstance(caught.value, TenantNotFound)
+    [record] = [r for r in caplog.records if r.name == "azure_auth.auth.tenant"]
+    assert "USGov" in record.message
+    assert "contoso.com" in record.message
+    assert "admin@" not in record.message
+
+
+@pytest.mark.parametrize(
+    "reply", [httpx2.Response(400, content=b""), httpx2.Response(200, json=[])], ids=["400", "list"]
+)
+def test_a_reply_of_an_unexpected_shape_is_an_auth_error(reply: httpx2.Response) -> None:
+    recorder = realm_by_host({COM: reply, US: UNKNOWN})
+    with pytest.raises(AuthError, match="tenant=") as caught:
+        look_up_user_realm("nobody@example.com", transport=recorder.transport)
+    assert not isinstance(caught.value, (TenantNotFound, NetworkError))
+
+
+def test_an_unexpected_reply_does_not_win_over_a_complete_one() -> None:
+    recorder = realm_by_host({COM: httpx2.Response(500, text="boom"), US: MANAGED})
+    assert look_up_user_realm("admin@contoso.com", transport=recorder.transport).domain == (
+        "contoso.com"
+    )
+
+
+@pytest.mark.parametrize(
+    "username",
+    [
+        "admin",
+        "a/b@contoso.com",
+        "x@contoso.com?y",
+        "a b@contoso.com",
+        "x@contoso.com#y",
+        "a%2F@contoso.com",
+        "@contoso.com",
+        "admin@",
+        "a@b@contoso.com",
+    ],
+)
+def test_a_username_that_is_not_one_is_refused_before_a_request(username: str) -> None:
+    recorder = Recorder([])
+    with pytest.raises(ValueError, match="username"):
+        look_up_user_realm(username, transport=recorder.transport)
+    assert recorder.requests == []
+
+
+def test_lookup_user_looks_the_domain_up_in_the_same_clouds() -> None:
+    recorder = realm_by_host({COM: MANAGED, US: MANAGED}, oidc=COMMERCIAL_OIDC)
+
+    tenant = Tenant.lookup_user("admin@contoso.com", transport=recorder.transport)
+
+    assert (tenant.id, tenant.cloud, tenant.domain) == (COMMERCIAL_ID, COMMERCIAL, "contoso.com")
+    oidc_urls = [url for url in recorder.urls() if REALM_PATH not in url]
+    assert sorted(oidc_urls) == sorted(
+        f"https://{host}/contoso.com/v2.0/.well-known/openid-configuration" for host in (COM, US)
+    )
+
+
+def test_lookup_user_with_chosen_clouds_asks_only_their_hosts() -> None:
+    recorder = realm_by_host({COM: SILENT, US: MANAGED}, oidc=COMMERCIAL_OIDC)
+    Tenant.lookup_user("admin@contoso.com", clouds=[US_GOV], transport=recorder.transport)
+    assert {request.url.host for request in recorder.requests} == {US}
+
+
+def test_lookup_user_gives_the_personal_account_tenant_for_a_consumer_domain() -> None:
+    recorder = realm_by_host({COM: CONSUMER, US: CONSUMER}, oidc=COMMERCIAL_OIDC)
+
+    tenant = Tenant.lookup_user("someone@gmail.com", transport=recorder.transport)
+
+    assert tenant == Tenant(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
+    assert PERSONAL_ACCOUNT_TENANT == "9188040d-6c67-4c5b-b112-36a304b66dad"
+    assert all(REALM_PATH in url for url in recorder.urls())
