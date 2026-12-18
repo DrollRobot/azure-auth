@@ -94,6 +94,7 @@ def install(fake_msal: FakeMsal, routes: Routes) -> None:
     fake_msal.accounts = [PARTNER_ACCOUNT, CUSTOMER_ACCOUNT]
 
     def silent(call: Call) -> Result | None:
+        """Send a silent request to the script of its account and tenant."""
         if call.kwargs["account"]["username"].lower() == CUSTOMER_USER.lower():
             return routes.customer(call)
         if _guid_of(call) == CUSTOMER_GUID:

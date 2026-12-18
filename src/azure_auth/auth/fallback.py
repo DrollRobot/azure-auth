@@ -15,10 +15,8 @@ import requests
 from msal.exceptions import MsalServiceError
 
 from azure_auth.auth.errors import (
-    AccountSelectionRequired,
+    LOCAL_ERRORS,
     AuthError,
-    BrokerUnavailable,
-    CacheEncryptionUnavailable,
     InteractionRequired,
     refused_by_entra,
 )
@@ -32,9 +30,6 @@ if TYPE_CHECKING:
 # multi-factor authentication (50078) or the sign-in itself (70043). Renewing a token keeps the
 # time of the first sign-in, so only asking for the password again helps.
 _TOO_OLD_CODES = frozenset({50078, 70043})
-
-# Errors raised on this machine, which another sign-in cannot fix.
-_LOCAL_ERRORS = (CacheEncryptionUnavailable, BrokerUnavailable, AccountSelectionRequired)
 
 
 def _resource(scopes: list[str]) -> str:
@@ -74,7 +69,7 @@ def _raised_as_is(error: AuthError) -> bool:
         ``True`` for a local error, and for Entra failing the request itself, such as a 5xx,
         which the context reports with the HTTP library's error as ``__cause__``.
     """
-    return isinstance(error, _LOCAL_ERRORS) or isinstance(
+    return isinstance(error, LOCAL_ERRORS) or isinstance(
         error.__cause__, requests.HTTPError | MsalServiceError
     )
 
@@ -104,6 +99,38 @@ def _home_refusal(view: AuthContext, resource: str, client_id: str) -> AuthError
             return exc
         raise
     return None
+
+
+def _quiet_refusal(
+    view: AuthContext, refused: InteractionRequired, resource: str, client_id: str
+) -> AuthError:
+    """Say, in a quiet view's refusal, what a partner sign-in would have had to fix.
+
+    Args:
+        view: The quiet partner view.
+        refused: The customer tenant's refusal.
+        resource: The resource of the refused request.
+        client_id: The client id of the refused request.
+
+    Returns:
+        ``refused``, for raising, with one sentence added: the partner has no saved sign-in
+        for the client id, or, from a silent request to the partner tenant, whether the saved
+        sign-in still works there.
+
+    Raises:
+        AuthError: If the request to the partner tenant failed in a way that is not Entra's
+            refusal, such as a local error or a 5xx.
+        NetworkError: If Entra ID could not be reached.
+    """
+    if refused.error is None:  # MSAL found nothing: no sign-in for this client id
+        return _with_sentence(refused, "The partner has no saved sign-in for this application.")
+    home_refusal = _home_refusal(view, resource, client_id)
+    if home_refusal is None:
+        return _with_sentence(
+            refused, "The partner's saved sign-in still works; the customer tenant refused it."
+        )
+    reason = str(home_refusal).rstrip(". ")
+    return _with_sentence(refused, f"The partner's saved sign-in no longer works: {reason}.")
 
 
 def _sign_in_partner(
@@ -162,8 +189,8 @@ def through_partner(
 
     A partner sign-in newer than the one the request started with is used without a window
     (:meth:`AuthContext._sign_in_partner`). A quiet view (``_partner_signs_in`` false) never
-    signs in: it raises the refusal, with a sentence saying whether the partner tenant still
-    issues tokens.
+    signs in: it raises the refusal, with a sentence saying what a partner sign-in would have
+    had to fix (:func:`_quiet_refusal`).
 
     Args:
         view: The partner view.
@@ -190,20 +217,17 @@ def through_partner(
         refused = exc
     resource = _resource(scopes)
     if not view._partner_signs_in:
-        home_refusal = _home_refusal(view, resource, client_id)
-        if home_refusal is None:
-            raise _with_sentence(
-                refused, "The partner's saved sign-in still works; the customer tenant refused it."
-            )
-        reason = str(home_refusal).rstrip(". ")
-        raise _with_sentence(refused, f"The partner's saved sign-in no longer works: {reason}.")
+        raise _quiet_refusal(view, refused, resource, client_id)
     if refused.error is None:  # MSAL found nothing: no sign-in for this client id
         reauthenticate = False
-    elif refused.error_codes & _TOO_OLD_CODES or _home_refusal(view, resource, client_id):
-        # Too old, or the saved sign-in no longer works. A plain sign-in could be answered by
-        # an access token still cached at home, with no window; asking for the password cannot.
+    elif refused.error_codes & _TOO_OLD_CODES:
         reauthenticate = True
     else:
-        raise refused
+        home_refusal = _home_refusal(view, resource, client_id)
+        if home_refusal is None:
+            raise refused  # The partner tenant issues tokens: the customer tenant refused.
+        # The saved sign-in no longer works. A plain sign-in could be answered by an access
+        # token still cached at home, with no window; asking for the password cannot.
+        reauthenticate = True
     _sign_in_partner(view, refused, resource, client_id, reauthenticate=reauthenticate, seen=seen)
     return view._acquire_once(scopes, client_id, claims, force_refresh, pick_account=False)

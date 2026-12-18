@@ -16,6 +16,8 @@ from azure_auth.auth.errors import (
     AuthError,
     BrokerUnavailable,
     CacheEncryptionUnavailable,
+    CacheFileEmpty,
+    CertificateUnavailable,
     ConsentRequired,
     InteractionRequired,
     KeyringLocked,
@@ -70,6 +72,9 @@ def test_errors_without_a_fallback_have_no_partner_error() -> None:
         (CacheEncryptionUnavailable("x"), False),
         (BrokerUnavailable("x"), False),
         (AccountSelectionRequired("x"), False),
+        # A local error stays local even with an OAuth error set.
+        (entra_answer(CacheFileEmpty("x", path="cache.bin"), error_name="invalid_grant"), False),
+        (entra_answer(CertificateUnavailable("x"), error_name="invalid_client"), False),
         (NetworkError("x"), False),
     ],
 )
@@ -131,6 +136,7 @@ def waiters(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
     monkeypatch.setattr("azure_auth.auth.context.Future", WatchedFuture)
 
     def wait_for(count: int) -> None:
+        """Wait until ``count`` threads wait for a shared sign-in."""
         for _ in range(count):
             assert WatchedFuture.waiting.acquire(timeout=WAIT), "a waiter never joined"
 
@@ -186,6 +192,7 @@ def test_partner_sign_ins_running_at_once_share_one_window(
     opened = threading.Event()
 
     def interactive(call: Call) -> Result:
+        """Open the one window, and keep it open until the other four wait."""
         opened.set()
         waiters(4)
         return token_result("partner")
@@ -195,6 +202,7 @@ def test_partner_sign_ins_running_at_once_share_one_window(
     done: list[None] = []
 
     def sign_in() -> None:
+        """Ask for the partner sign-in, and note that it returned."""
         home._sign_in_partner("app", RESOURCE, reauthenticate=True, seen=0)
         done.append(None)
 
@@ -214,6 +222,7 @@ def test_waiters_get_the_failure_of_the_shared_sign_in(
     """When the shared window fails, every request that waited for it raises its error."""
 
     def interactive(call: Call) -> Result:
+        """Fail the shared window once the other four wait for it."""
         waiters(4)
         return error_result("access_denied")
 
@@ -222,6 +231,7 @@ def test_waiters_get_the_failure_of_the_shared_sign_in(
     errors: list[Exception] = []
 
     def sign_in() -> None:
+        """Ask for the partner sign-in, and keep the error it raises."""
         try:
             home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
         except AuthError as exc:
@@ -269,6 +279,7 @@ def test_an_interrupted_sign_in_does_not_leave_waiters_waiting(
     errors: list[AuthError] = []
 
     def wait_for_the_sign_in() -> None:
+        """Wait for the sign-in the main thread holds, and keep its error."""
         try:
             home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
         except AuthError as exc:
@@ -277,6 +288,7 @@ def test_an_interrupted_sign_in_does_not_leave_waiters_waiting(
     waiter = threading.Thread(target=wait_for_the_sign_in)
 
     def interactive(call: Call) -> Result:
+        """Start the waiter, then interrupt the sign-in once it waits."""
         waiter.start()
         waiters(1)
         raise KeyboardInterrupt
@@ -425,6 +437,7 @@ def test_a_newer_sign_in_by_another_request_is_used_without_a_window(
     home = AuthContext(TENANT, username=PARTNER_USER)
 
     def partner_here(call: Call) -> Result | None:
+        """Refuse the first request, after another request signs the partner in."""
         if signed_in(call):
             return token_result("partner-token")
         # Another request signs the partner in again before this one is refused.
@@ -550,10 +563,27 @@ def locked(call: Call) -> Result:
     raise KeyringLocked("the keyring is locked")
 
 
+def emptied(call: Call) -> Result:
+    """Stand in for a sign-in whose cache file is there but empty.
+
+    Args:
+        call: The sign-in.
+
+    Raises:
+        CacheFileEmpty: Always.
+    """
+    raise CacheFileEmpty("the cache file is empty", path="cache.bin")
+
+
 @pytest.mark.parametrize(
     ("sign_in", "raised"),
-    [(unreachable, NetworkError), (server_error, AuthError), (locked, KeyringLocked)],
-    ids=["network", "server-error", "keyring"],
+    [
+        (unreachable, NetworkError),
+        (server_error, AuthError),
+        (locked, KeyringLocked),
+        (emptied, CacheFileEmpty),
+    ],
+    ids=["network", "server-error", "keyring", "empty-cache-file"],
 )
 def test_a_network_error_in_the_partner_sign_in_is_raised(
     fake_msal: FakeMsal,
@@ -647,3 +677,16 @@ def test_a_failed_check_at_the_partner_tenant_is_raised(
         partner_view().acquire_token([ARM_SCOPE], client_id="app")
     assert type(caught.value) is raised
     assert fake_msal.methods() == ["silent", "silent"]
+
+
+def test_the_quiet_view_says_when_the_partner_has_no_saved_sign_in(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """No sign-in for the client id: the quiet view says so, and asks the partner tenant nothing."""
+    with pytest.raises(InteractionRequired) as caught:
+        partner_view(signs_in=False).acquire_token([ARM_SCOPE], client_id="app")
+    assert caught.value.error is None
+    assert str(caught.value).endswith(
+        "first. The partner has no saved sign-in for this application."
+    )
+    assert fake_msal.methods() == ["silent"]

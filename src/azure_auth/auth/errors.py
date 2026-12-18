@@ -241,6 +241,17 @@ class AmbiguousTenant(AuthError):
         self.candidates = tuple(candidates)
 
 
+# Errors raised on this machine, not by Entra: no other account or sign-in can fix them, so
+# they are raised, never answered by a fallback (KeyringLocked is a CacheEncryptionUnavailable).
+LOCAL_ERRORS: tuple[type[AuthError], ...] = (
+    CacheEncryptionUnavailable,
+    CacheFileEmpty,
+    CertificateUnavailable,
+    BrokerUnavailable,
+    AccountSelectionRequired,
+)
+
+
 def broker_status(result: Mapping[str, Any] | None) -> str | None:
     """Read the Windows broker's own status out of a failed MSAL result.
 
@@ -372,12 +383,9 @@ def refused_by_entra(error: BaseException) -> bool:
     """
     if isinstance(error, InteractionRequired | ConsentRequired):
         return True
-    local = (
-        CacheEncryptionUnavailable,
-        BrokerUnavailable,
-        AccountSelectionRequired,
+    return (
+        isinstance(error, AuthError) and not isinstance(error, LOCAL_ERRORS) and bool(error.error)
     )
-    return isinstance(error, AuthError) and not isinstance(error, local) and bool(error.error)
 
 
 def error_from_msal_result(
