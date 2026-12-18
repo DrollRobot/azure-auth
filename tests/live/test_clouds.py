@@ -39,6 +39,7 @@ from azure_auth import (
     Tenant,
     TenantNotFound,
 )
+from azure_auth.auth.tenant import PERSONAL_ACCOUNT_TENANT, look_up_user_realm
 from azure_auth.clients import ArmClient, ResourceClient
 from azure_auth.clouds import CHINA, CLOUDS, COMMERCIAL, US_GOV, US_GOV_DOD, Cloud
 from azure_auth.constants import (
@@ -615,3 +616,61 @@ async def test_a_discovered_context_runs_compliance_cmdlets_in_its_cloud(
 
     assert isinstance(labels, list)
     assert httpx2.URL(ipps.base_url).host.endswith(f".{httpx2.URL(auth.tenant.cloud.ipps).host}")
+
+
+# ---------------------------------------------------------------------------- tenant from username
+
+# Public tenants found from a username, checked 2026-12-18; the user lookup and the tenant
+# lookup need no account. (username, tenant GUID, cloud).
+USERNAME_TENANTS = {
+    "primary-domain": ("nobody@microsoft.com", "72f988bf-86f1-41af-91ab-2d7cd011db47", COMMERCIAL),
+    "other-domain": ("nobody@xbox.com", "72f988bf-86f1-41af-91ab-2d7cd011db47", COMMERCIAL),
+    "subdomain": ("nobody@foo.microsoft.com", "72f988bf-86f1-41af-91ab-2d7cd011db47", COMMERCIAL),
+    "dod": ("nobody@army.mil", "fae6d70f-954b-4811-92b6-0530d6f84c43", US_GOV_DOD),
+    "personal": ("nobody@gmail.com", PERSONAL_ACCOUNT_TENANT, COMMERCIAL),
+}
+
+
+@pytest.mark.parametrize(
+    ("username", "guid", "cloud"), USERNAME_TENANTS.values(), ids=USERNAME_TENANTS.keys()
+)
+def test_a_username_finds_its_tenant(username: str, guid: str, cloud: Cloud) -> None:
+    tenant = Tenant.lookup_user(username)
+    assert (tenant.id, tenant.cloud) == (guid, cloud)
+
+
+def test_a_username_at_an_unregistered_domain_is_not_found() -> None:
+    with pytest.raises(TenantNotFound):
+        Tenant.lookup_user("nobody@zzqx-not-registered-9137.com")
+
+
+@needs_user
+def test_the_test_users_tenant_is_found_from_the_username() -> None:
+    """A work account finds the configured tenant; a personal one the personal-account tenant."""
+    found = Tenant.lookup_user(USERNAME)
+    if look_up_user_realm(USERNAME).consumer:
+        assert found.id == PERSONAL_ACCOUNT_TENANT
+    else:
+        assert found == Tenant.lookup(TENANT)
+
+
+@needs_user
+@needs_graph
+@pytest.mark.interactive
+@pytest.mark.anyio
+async def test_a_work_account_signs_in_with_only_its_username() -> None:
+    if look_up_user_realm(USERNAME).consumer:
+        pytest.skip(
+            "deferred: what a personal account can do at the personal-account tenant "
+            "(design/2026-12-18-tenant-from-username-design.md, Known limits)"
+        )
+    walkthrough(sign_in_step("browser"))
+    auth = AuthContext(
+        username=USERNAME, browser_timeout=SIGN_IN_TIMEOUT_SECONDS, browser=SIGN_IN_BROWSER
+    )
+    async with GraphClient(auth, scopes=["User.Read"]) as graph:
+        await graph.login(pick_account=True)
+        me = await graph.get("/me", params={"$select": "userPrincipalName"})
+
+    assert auth.tenant == Tenant.lookup(TENANT)
+    assert me["userPrincipalName"].lower() == USERNAME.lower()
