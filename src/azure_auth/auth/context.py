@@ -26,7 +26,7 @@ import time
 import webbrowser
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
@@ -85,6 +85,10 @@ _CLIENT_CAPABILITIES = ["CP1"]
 _DEFAULT_BROWSER_TIMEOUT_SECONDS = 120
 
 _TokenKey = tuple[str, frozenset[str]]
+
+# What a customer context was made with, beyond its tenant and username: the customer's cloud
+# as asked for or defaulted, the caller's before_browser_opens and retry_partner.
+_CustomerSettings = tuple[Cloud, Callable[[], object] | None, bool]
 
 # The client id a managed identity's tokens are remembered under. The identity endpoint takes
 # no client id for a system-assigned identity, and a user-assigned identity's is fixed, so one
@@ -615,7 +619,11 @@ class AuthContext:
         # Whether the token last returned for a key came from Entra, or from a cache.
         self._from_entra: dict[_TokenKey, bool] = {}
         self._tenant_contexts: dict[str, AuthContext] = {}
-        self._lookups: dict[str, Tenant] = {}
+        # Customer contexts (get_tenant_context with username=), by tenant GUID and lowercased
+        # username, with the settings each was made with.
+        self._customer_contexts: dict[tuple[str, str], tuple[AuthContext, _CustomerSettings]] = {}
+        # Tenants looked up by name, by lowercased name and the cloud asked (None: this one's).
+        self._lookups: dict[tuple[str, Cloud | None], Tenant] = {}
         self._guard = threading.Lock()
         self._aio: AsyncAuthContext | None = None
         # On a home context: the interactive sign-ins that returned a token, per client id,
@@ -626,6 +634,9 @@ class AuthContext:
         # On a partner view (_partner_view): whether it may sign the partner in at the partner
         # tenant. None on every other context.
         self._partner_signs_in: bool | None = None
+        # On a customer context (get_tenant_context with username=): the account each client
+        # and client id uses. None on every other context.
+        self._choices: fallback.Choices | None = None
 
     def __repr__(self) -> str:
         """Describe the context without revealing credentials.
@@ -716,7 +727,15 @@ class AuthContext:
 
     # ------------------------------------------------------------------ tenants
 
-    def get_tenant_context(self, tenant: str) -> AuthContext:
+    def get_tenant_context(
+        self,
+        tenant: str,
+        *,
+        username: str | None = None,
+        cloud: Cloud | str | None = None,
+        before_browser_opens: Callable[[], object] | None = None,
+        retry_partner: bool = True,
+    ) -> AuthContext:
         """Return a context for another tenant that reuses this context's sign-in.
 
         The new context shares this context's credentials, cache, username and cloud, so a
@@ -726,19 +745,75 @@ class AuthContext:
         silently it raises :class:`InteractionRequired` or :class:`ConsentRequired` carrying
         the tenant id. Its :attr:`home` is this context's :attr:`home`.
 
+        With ``username``, an account in the customer tenant, the context falls back to that
+        account where GDAP does not reach. Each client's first token is tried through this
+        context's sign-in, as without ``username``. When this context has no sign-in for the
+        client, or its sign-in is too old for the customer or no longer works, it signs in
+        again at its own tenant, opening a window where needed. When Entra still refuses, the
+        customer account signs in, with the
+        same cache, client id, browser settings and broker settings as this context, opening a
+        window in the customer tenant when it has no usable sign-in; for missing consent, on
+        Entra's consent screen, where an administrator can consent for the whole tenant. A
+        network error, a 5xx from Entra and a local error such as :class:`KeyringLocked` are
+        raised instead. Each client then keeps the account its first token came from, and so
+        does each client id for requests made on the context itself.
+        :meth:`username_for` and :meth:`partner_error_for` say which account a client uses
+        and why. Right before a customer window opens, the partner's error is logged at INFO
+        (logger ``azure_auth.auth.fallback``). When both sign-ins fail, the customer's error
+        is raised, with the partner's in :attr:`AuthError.partner_error`.
+
         Args:
             tenant: Tenant id (GUID) or verified domain name of the other tenant.
+            username: The user principal name of an account in that tenant to fall back to.
+                Repeated calls with the same tenant and username (in any case) return the
+                same object; another username gives another context. Contexts without
+                ``username`` are kept apart and never prompt.
+            cloud: With ``username``: the customer tenant's cloud, as a
+                :class:`~azure_auth.Cloud` or its name, when it is not this context's. A
+                domain name is then looked up in that cloud. In another cloud than this
+                context's, the partner sign-in is never tried, and every client signs in with
+                the customer account there. Clients take their hosts from the context's
+                cloud when they are built, so it cannot be learned later.
+            before_browser_opens: With ``username``: called right before each window of the
+                customer account opens, on the thread signing in, as
+                :class:`AuthContext`'s argument of that name. This context's own hook is not
+                called for them.
+            retry_partner: With ``username``: whether a client tries the partner sign-in
+                after another client of the context has signed in with the customer account,
+                for any reason (default). ``False`` sends every later client straight to the
+                customer account, so no more partner windows open.
 
         Returns:
-            The context for that tenant, or this context when the tenant is its own. Repeated
-            calls return the same object.
+            The context for that tenant, or this context when the tenant is its own and no
+            ``username`` is given. Repeated calls return the same object.
 
         Raises:
             ValueError: If this context is a managed identity, or an application whose
-                credential is one, and ``tenant`` is not its own (:meth:`_own_tenant_only`).
+                credential is one, and ``tenant`` is not its own (:meth:`_own_tenant_only`);
+                if ``username`` is given to an app flow or a managed identity; if ``cloud``,
+                ``before_browser_opens`` or ``retry_partner`` is given without ``username``;
+                or if the context for this tenant and username was made with another
+                ``cloud``, ``before_browser_opens`` or ``retry_partner``.
             TenantNotFound, NetworkError, AuthError: From looking a domain name up, in this
-                cloud.
+                cloud or in ``cloud``.
         """
+        customer_cloud = None if cloud is None else get_cloud(cloud)
+        if username is None:
+            for name, given in (
+                ("cloud", cloud is not None),
+                ("before_browser_opens", before_browser_opens is not None),
+                ("retry_partner", not retry_partner),
+            ):
+                if given:
+                    raise ValueError(f"{name} is only used with username=, a customer account")
+        elif not username:
+            raise ValueError("username must name an account in the customer tenant")
+        elif self.is_app_flow:
+            raise ValueError(
+                "username= names a customer account to fall back to from a partner's user "
+                "sign-in; GDAP roles do not apply to an application's or a managed identity's "
+                "tokens"
+            )
         guid = as_guid(tenant)
         if self._own_tenant_only():
             if guid is not None and guid == self._tenant.id:
@@ -748,12 +823,13 @@ class AuthContext:
             )
         found = None
         if guid is None:
-            found = self._lookups.get(tenant.lower())
-            if found is None:
-                found = self._lookups[tenant.lower()] = Tenant.lookup(
-                    tenant, self._tenant.cloud, clouds=self._given.lookup_clouds
-                )
+            found = self._look_up(tenant, customer_cloud)
             guid = found.guid
+        if username is not None:
+            asked_cloud = customer_cloud or self._tenant.cloud
+            customer_tenant = found or Tenant(guid, asked_cloud)
+            settings: _CustomerSettings = (asked_cloud, before_browser_opens, retry_partner)
+            return self._customer_context(customer_tenant, username, settings)
         if guid == self._tenant.id:
             return self
         with self._guard:
@@ -770,6 +846,125 @@ class AuthContext:
                 # First addressed by GUID, now by name: keep what the name's lookup found.
                 context._tenant = found
             return context
+
+    def _look_up(self, name: str, cloud: Cloud | None) -> Tenant:
+        """Look a tenant up by domain name, once for each name and cloud.
+
+        Args:
+            name: The domain name.
+            cloud: The cloud to look in, or ``None`` for this context's, with its lookup clouds.
+
+        Returns:
+            The tenant.
+
+        Raises:
+            TenantNotFound, NetworkError, AuthError: From the lookup.
+        """
+        key = (name.lower(), cloud)
+        found = self._lookups.get(key)
+        if found is None:
+            if cloud is None:
+                found = Tenant.lookup(name, self._tenant.cloud, clouds=self._given.lookup_clouds)
+            else:
+                found = Tenant.lookup(name, cloud, clouds=(cloud,))
+            self._lookups[key] = found
+        return found
+
+    def _customer_context(
+        self, tenant: Tenant, username: str, settings: _CustomerSettings
+    ) -> AuthContext:
+        """Return the context that falls back to a customer account, made once.
+
+        The context is a GDAP context of this context's sign-in that never prompts itself:
+        each request goes to the account chosen in its :class:`fallback.Choices`. Those hold
+        a partner view that signs in (:meth:`_partner_view`), a quiet one, and a context for
+        the customer account that copies this context's settings and may prompt.
+
+        Args:
+            tenant: The customer tenant, in its cloud.
+            username: The customer account.
+            settings: The customer's cloud, the caller's ``before_browser_opens`` and
+                ``retry_partner``.
+
+        Returns:
+            The context.
+
+        Raises:
+            ValueError: If the context for the tenant and username was made with other
+                settings.
+        """
+        key = (str(tenant.guid), username.lower())
+        with self._guard:
+            existing = self._customer_contexts.get(key)
+            if existing is None:
+                context = self._new_customer_context(tenant, username, settings)
+                self._customer_contexts[key] = (context, settings)
+                return context
+        context, made_with = existing
+        for name, asked, made in zip(
+            ("cloud", "before_browser_opens", "retry_partner"), settings, made_with, strict=True
+        ):
+            if asked != made:
+                raise ValueError(
+                    f"The context for tenant {tenant} and {username} was made with another "
+                    f"{name}; give the same, or use that context"
+                )
+        return context
+
+    def _new_customer_context(
+        self, tenant: Tenant, username: str, settings: _CustomerSettings
+    ) -> AuthContext:
+        """Build the context that falls back to a customer account (:meth:`_customer_context`).
+
+        Args:
+            tenant: The customer tenant, in its cloud.
+            username: The customer account.
+            settings: The customer's cloud, the caller's ``before_browser_opens`` and
+                ``retry_partner``.
+
+        Returns:
+            The new context.
+        """
+        _cloud, before_browser_opens, retry_partner = settings
+        customer = AuthContext.__new__(AuthContext)
+        customer._given = replace(
+            self._given,
+            tenant=tenant,
+            username=username,
+            before_browser_opens=fallback.customer_window_hook(
+                tenant, username, before_browser_opens
+            ),
+        )
+        customer._tenant = tenant
+        customer._can_prompt = True
+        customer._home = customer
+        customer._init_state()
+        partner_cloud = self._home.tenant.cloud
+        partner: AuthContext | None = None
+        quiet: AuthContext | None = None
+        skipped: AuthError | None = None
+        if tenant.cloud == partner_cloud:
+            partner = self._partner_view(tenant, signs_in=True)
+            quiet = self._partner_view(tenant, signs_in=False)
+        else:
+            skipped = AuthError(
+                f"Tenant {tenant} is in the {tenant.cloud.name} cloud and the partner in the "
+                f"{partner_cloud.name} cloud, so the partner sign-in is not tried."
+            )
+        context = AuthContext.__new__(AuthContext)
+        context._given = self._given
+        context._tenant = tenant
+        context._can_prompt = False
+        context._home = self._home
+        context._init_state()
+        context._choices = fallback.Choices(
+            partner=partner,
+            quiet=quiet,
+            customer=customer,
+            retry_partner=retry_partner,
+            skipped=skipped,
+        )
+        return context
 
     def _partner_view(self, tenant: Tenant, *, signs_in: bool) -> AuthContext:
         """Build a GDAP context for a customer tenant that renews the partner's sign-in.
@@ -796,6 +991,65 @@ class AuthContext:
         view._init_state()
         view._partner_signs_in = signs_in
         return view
+
+    # ------------------------------------------------------------------ which account
+
+    def _context_for(self, client: object) -> AuthContext:
+        """Return the context a client's requests go to now.
+
+        Args:
+            client: A resource client, or a client id for requests made on this context
+                itself.
+
+        Returns:
+            This context, unless it falls back to a customer account. Then the context chosen
+            for ``client``; before a choice, the partner view, or the customer account's
+            context when the partner sign-in is never tried.
+        """
+        if self._choices is None:
+            return self
+        return self._choices.context_for(client) or self._choices.partner or self._choices.customer
+
+    def username_for(self, client: object) -> str | None:
+        """Say which account a client's tokens are issued to.
+
+        On a context from :meth:`get_tenant_context` with ``username=``, a client uses the
+        partner's account or the customer account, whichever gave its first token, so that a
+        GDAP failure that an administrator must fix does not stay hidden behind a fallback
+        that succeeded.
+
+        Args:
+            client: A resource client of this context, or a client id for requests made on
+                the context itself (:meth:`acquire_token`, :meth:`login`).
+
+        Returns:
+            The username of the account, or ``None`` before the client's first token. On any
+            other context, :attr:`username`.
+        """
+        if self._choices is None:
+            return self.username
+        chosen = self._choices.context_for(client)
+        return None if chosen is None else chosen.username
+
+    def partner_error_for(self, client: object) -> AuthError | None:
+        """Return the error that sent a client to the customer account.
+
+        Args:
+            client: A resource client of this context, or a client id for requests made on
+                the context itself.
+
+        Returns:
+            The partner sign-in's error, for a client that uses the customer account because
+            Entra refused the partner. With ``retry_partner=False``, a client that skipped the
+            partner sign-in gets the error of the first client that fell back; when the
+            customer is in another cloud, an error that says so. ``None`` for a client that
+            uses the partner account, before the client's first token, for a client sent to
+            the customer account by a ``login()`` option in the partner's cloud, and on a
+            context created without ``username=``.
+        """
+        if self._choices is None:
+            return None
+        return self._choices.error_for(client)
 
     # ------------------------------------------------------------------ public token API
 
@@ -920,7 +1174,10 @@ class AuthContext:
         """Acquire a token, signing in first when that is needed and allowed.
 
         This is what resource clients call. Concurrent calls for the same client id and
-        scopes are serialised, so a cold start opens one browser window, not many.
+        scopes are serialised, so a cold start opens one browser window, not many. On a context
+        from :meth:`get_tenant_context` with ``username=``, the first request for a client id
+        chooses its account, falling back to the customer account where Entra refuses the
+        partner's, and later requests for that client id keep it.
 
         Args:
             scopes: Scopes to request.
@@ -938,6 +1195,10 @@ class AuthContext:
             AuthError: For any other failure.
             NetworkError: If Entra ID could not be reached.
         """
+        if self._choices is not None:
+            return self._choices.acquire(
+                scopes, self.resolve_client_id(client_id), claims, force_refresh
+            )
         return self._acquire(scopes, client_id, claims, force_refresh, pick_account=False)
 
     def login(
@@ -953,7 +1214,10 @@ class AuthContext:
 
         Resource clients call this from their own ``login()`` with their client id and
         scopes. Calling it is optional, because the first token request signs in anyway. A
-        managed identity gets its token; the other arguments mean nothing to it.
+        managed identity gets its token; the other arguments mean nothing to it. On a context
+        from :meth:`get_tenant_context` with ``username=``, ``pick_account``,
+        ``reauthenticate`` and ``consent`` sign the customer account in and fix the client id
+        to it: the partner account cannot open a window in a customer tenant.
 
         Args:
             client_id: Client id to sign in to; ``None`` only for a system-assigned managed
@@ -980,11 +1244,17 @@ class AuthContext:
 
         Raises:
             ValueError: If more than one of ``pick_account``, ``reauthenticate`` and
-                ``consent`` is set.
+                ``consent`` is set, or one is set on a context with ``username=`` for a client
+                id that uses the partner account, which it would switch.
             InteractionRequired: If this context came from :meth:`get_tenant_context` and the
                 user must sign in.
             NetworkError: If Entra ID could not be reached.
         """
+        if self._choices is not None:
+            self._choices.login(
+                self.resolve_client_id(client_id), scopes, pick_account, reauthenticate, consent
+            )
+            return
         if pick_account + reauthenticate + consent > 1:
             raise ValueError("Only one of pick_account, reauthenticate and consent can be set")
         if self._given.managed_identity:
@@ -1030,7 +1300,9 @@ class AuthContext:
 
         A token in the cache, or one the refresh token can get, is returned; when somebody
         would have to sign in, the request fails instead. Resource clients use it to look at
-        what a tenant has granted before asking for more.
+        what a tenant has granted before asking for more. On a context from
+        :meth:`get_tenant_context` with ``username=``, it chooses no account: it uses the one
+        the client id uses, or the partner's before a choice, and signs nobody in.
 
         Args:
             scopes: Scopes to request.
@@ -1049,6 +1321,11 @@ class AuthContext:
             AuthError: For any other failure.
             NetworkError: If Entra ID could not be reached.
         """
+        if self._choices is not None:
+            # A silent request chooses nothing: it goes to the account the client id uses now.
+            return self._context_for(self.resolve_client_id(client_id)).acquire_token_silently(
+                scopes, client_id=client_id, force_refresh=force_refresh
+            )
         return self._acquire(
             scopes, client_id, None, force_refresh, pick_account=False, silent_only=True
         )
@@ -1892,16 +2169,61 @@ class AsyncAuthContext:
         """The asynchronous view of :attr:`AuthContext.home`."""
         return self._sync.home.aio
 
-    def get_tenant_context(self, tenant: str) -> AsyncAuthContext:
+    def get_tenant_context(
+        self,
+        tenant: str,
+        *,
+        username: str | None = None,
+        cloud: Cloud | str | None = None,
+        before_browser_opens: Callable[[], object] | None = None,
+        retry_partner: bool = True,
+    ) -> AsyncAuthContext:
         """Return the asynchronous view of :meth:`AuthContext.get_tenant_context`.
 
         Args:
             tenant: Tenant id (GUID) or verified domain name of the other tenant.
+            username: An account in that tenant to fall back to; see
+                :meth:`AuthContext.get_tenant_context`.
+            cloud: With ``username``: the customer tenant's cloud.
+            before_browser_opens: With ``username``: called right before each window of the
+                customer account opens.
+            retry_partner: With ``username``: whether a client tries the partner sign-in
+                after another client has used the customer account.
 
         Returns:
             The asynchronous view of the context for that tenant.
         """
-        return self._sync.get_tenant_context(tenant).aio
+        return self._sync.get_tenant_context(
+            tenant,
+            username=username,
+            cloud=cloud,
+            before_browser_opens=before_browser_opens,
+            retry_partner=retry_partner,
+        ).aio
+
+    def username_for(self, client: object) -> str | None:
+        """Say which account a client's tokens are issued to; see :meth:`AuthContext.username_for`.
+
+        Args:
+            client: A resource client of this context, or a client id.
+
+        Returns:
+            The username, or ``None`` before the client's first token.
+        """
+        return self._sync.username_for(client)
+
+    def partner_error_for(self, client: object) -> AuthError | None:
+        """Return the error that sent a client to the customer account.
+
+        See :meth:`AuthContext.partner_error_for`.
+
+        Args:
+            client: A resource client of this context, or a client id.
+
+        Returns:
+            The partner sign-in's error, or ``None``.
+        """
+        return self._sync.partner_error_for(client)
 
     async def get_token(
         self,

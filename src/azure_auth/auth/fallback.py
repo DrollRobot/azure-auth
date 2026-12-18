@@ -1,15 +1,26 @@
-"""The GDAP fallback: a partner sign-in that is renewed when a customer tenant needs it.
+"""The GDAP fallback: a partner sign-in that is renewed, and a customer account behind it.
 
 A *partner view* is a GDAP context for a customer tenant (:meth:`AuthContext._partner_view`).
 When the customer tenant refuses its token, :func:`through_partner` works out why and, where a
 new partner sign-in at the partner tenant would help, signs the partner in there and tries
 once more. A *quiet* partner view never signs in; its error says whether the partner's saved
 sign-in still works.
+
+A customer context, from ``get_tenant_context(tenant, username=...)``, holds a
+:class:`Choices`: the partner view, the quiet view and a context for the customer account. It
+remembers which of them serves each client and each client id, and makes that choice for the
+requests made on the context itself.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import contextlib
+import contextvars
+import logging
+import threading
+import weakref
+from collections.abc import Callable, Iterable, Iterator
+from typing import TYPE_CHECKING, TypeVar
 
 import requests
 from msal.exceptions import MsalServiceError
@@ -17,14 +28,27 @@ from msal.exceptions import MsalServiceError
 from azure_auth.auth.errors import (
     LOCAL_ERRORS,
     AuthError,
+    ConsentRequired,
     InteractionRequired,
     refused_by_entra,
+    with_partner_error,
 )
 
 if TYPE_CHECKING:
     from azure.core.credentials import AccessTokenInfo
 
     from azure_auth.auth.context import AuthContext
+    from azure_auth.auth.tenant import Tenant
+
+_LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+# The partner error a customer sign-in is running for, on this thread or task, so that the
+# customer context's window hook can log it (Choices.announce, customer_window_hook).
+_ANNOUNCED: contextvars.ContextVar[AuthError | None] = contextvars.ContextVar(
+    "azure_auth_partner_error", default=None
+)
 
 # AADSTS codes for a Conditional Access policy that finds the partner's sign-in too old: the
 # multi-factor authentication (50078) or the sign-in itself (70043). Renewing a token keeps the
@@ -231,3 +255,368 @@ def through_partner(
         reauthenticate = True
     _sign_in_partner(view, refused, resource, client_id, reauthenticate=reauthenticate, seen=seen)
     return view._acquire_once(scopes, client_id, claims, force_refresh, pick_account=False)
+
+
+def customer_window_hook(
+    tenant: Tenant, username: str, before_browser_opens: Callable[[], object] | None
+) -> Callable[[], None]:
+    """Build the customer context's ``before_browser_opens``.
+
+    Args:
+        tenant: The customer tenant.
+        username: The customer account.
+        before_browser_opens: The caller's own hook, or ``None``.
+
+    Returns:
+        A hook that, when the window opens for a fallback (:meth:`Choices.announce`), logs the
+        partner's error at INFO, and then calls ``before_browser_opens``, if any.
+    """
+
+    def before_customer_window() -> None:
+        """Log why the customer account signs in, then run the caller's hook."""
+        partner_error = _ANNOUNCED.get()
+        if partner_error is not None:
+            _LOGGER.info(
+                "The partner sign-in to tenant %s failed (%s); signing in as %s",
+                tenant,
+                partner_error,
+                username,
+            )
+        if before_browser_opens is not None:
+            before_browser_opens()
+
+    return before_customer_window
+
+
+class Choices:
+    """The account each client and each client id of a customer context uses.
+
+    A customer context tries the partner sign-in first, through :attr:`partner`, and signs in
+    with the customer account, through :attr:`customer`, when Entra refuses it. Once a client
+    or client id has a token from one of them, it keeps that one. Requests made on the context
+    itself, not through a client, are keyed by their resolved client id (:meth:`acquire`,
+    :meth:`login`).
+
+    Attributes:
+        partner: The partner view that may sign the partner in, or ``None`` when the customer
+            is in another cloud than the partner.
+        quiet: The partner view that never signs in, or ``None`` as for ``partner``.
+        customer: The context for the customer account, which may prompt.
+        retry_partner: Whether a client tries the partner sign-in after another client of the
+            context has used the customer account.
+        skipped: When the customer is in another cloud: the error that says so, which stands
+            for the partner's. Else ``None``.
+    """
+
+    def __init__(
+        self,
+        *,
+        partner: AuthContext | None,
+        quiet: AuthContext | None,
+        customer: AuthContext,
+        retry_partner: bool,
+        skipped: AuthError | None,
+    ) -> None:
+        """Hold the three contexts, with no account chosen yet.
+
+        Args:
+            partner: The partner view that may sign in, or ``None``.
+            quiet: The partner view that never signs in, or ``None``.
+            customer: The context for the customer account.
+            retry_partner: Whether later clients try the partner after a fallback.
+            skipped: The error that stands for the partner's when it is never tried.
+        """
+        self.partner = partner
+        self.quiet = quiet
+        self.customer = customer
+        self.retry_partner = retry_partner
+        self.skipped = skipped
+        self._lock = threading.Lock()
+        self._by_client: weakref.WeakKeyDictionary[object, tuple[AuthContext, AuthError | None]] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._by_client_id: dict[str, tuple[AuthContext, AuthError | None]] = {}
+        self._for_all: tuple[AuthContext, AuthError | None] | None = None
+        # The partner error of the first fallback, for retry_partner=False.
+        self._first_fallback: AuthError | None = None
+        # One lock per client id, held while a request on the context itself chooses.
+        self._client_id_locks: dict[str, threading.Lock] = {}
+
+    # ------------------------------------------------------------------ the choices
+
+    def _chosen(self, key: object) -> tuple[AuthContext, AuthError | None] | None:
+        """Read the choice for a client or client id; the caller holds the lock.
+
+        Args:
+            key: A client, or a client id.
+
+        Returns:
+            The context and partner error chosen, the choice for every client, or ``None``.
+        """
+        if isinstance(key, str):
+            return self._by_client_id.get(key) or self._for_all
+        return self._by_client.get(key) or self._for_all
+
+    def context_for(self, key: object) -> AuthContext | None:
+        """Return the context chosen for a client or a client id.
+
+        Args:
+            key: A client, or a client id for requests made on the context itself.
+
+        Returns:
+            The context, or ``None`` before the first token.
+        """
+        with self._lock:
+            chosen = self._chosen(key)
+        return None if chosen is None else chosen[0]
+
+    def error_for(self, key: object) -> AuthError | None:
+        """Return the partner error that sent a client or client id to the customer account.
+
+        Args:
+            key: A client, or a client id.
+
+        Returns:
+            The error, or ``None`` for one that uses the partner account, has no token yet, or
+            was sent to the customer account by a login option in the partner's cloud.
+        """
+        with self._lock:
+            chosen = self._chosen(key)
+        return None if chosen is None else chosen[1]
+
+    def _note_fallback(self, context: AuthContext, error: AuthError | None) -> None:
+        """Remember the first fallback to the customer account; the caller holds the lock.
+
+        Args:
+            context: The context chosen.
+            error: The partner error that sent it there, or ``None``.
+        """
+        if context is not self.customer or self._first_fallback is not None:
+            return
+        self._first_fallback = error or AuthError(
+            "The partner sign-in was not tried: an earlier sign-in in this context used the "
+            f"customer account {self.customer.username}, and retry_partner is False."
+        )
+
+    def choose(self, key: object, context: AuthContext, error: AuthError | None) -> None:
+        """Fix the context a client or client id uses.
+
+        Args:
+            key: A client, held weakly, or a client id.
+            context: :attr:`partner` or :attr:`customer`.
+            error: The partner error that sent it to the customer account, or ``None``.
+        """
+        with self._lock:
+            if isinstance(key, str):
+                self._by_client_id[key] = (context, error)
+            else:
+                self._by_client[key] = (context, error)
+            self._note_fallback(context, error)
+
+    def choose_all(self, context: AuthContext, error: AuthError | None) -> None:
+        """Fix one context for every client and client id, before any has a choice of its own.
+
+        Args:
+            context: :attr:`partner` or :attr:`customer`.
+            error: The partner error that sent every client to the customer account, or
+                ``None``.
+        """
+        with self._lock:
+            self._for_all = (context, error)
+            self._note_fallback(context, error)
+
+    def any_chosen(self) -> bool:
+        """Say whether any client or client id has a context chosen.
+
+        Returns:
+            ``True`` once anything was chosen.
+        """
+        with self._lock:
+            return bool(self._by_client_id or len(self._by_client) or self._for_all)
+
+    def straight_to_customer(self) -> AuthError | None:
+        """Say whether a new client skips the partner sign-in, and why.
+
+        Returns:
+            :attr:`skipped`; or, with ``retry_partner=False`` after the first fallback, the
+            partner error of that fallback; else ``None``, and the partner is tried.
+        """
+        if self.skipped is not None:
+            return self.skipped
+        if self.retry_partner:
+            return None
+        with self._lock:
+            return self._first_fallback
+
+    # ------------------------------------------------------------------ the customer sign-in
+
+    @contextlib.contextmanager
+    def announce(self, error: AuthError) -> Iterator[None]:
+        """Have a customer window opened in this block log the partner's error first.
+
+        The window hook of :attr:`customer` (:func:`customer_window_hook`) reads it, on the
+        thread that opens the window, so nothing is logged when the cache answers.
+
+        Args:
+            error: The partner's error.
+
+        Yields:
+            Nothing.
+        """
+        token = _ANNOUNCED.set(error)
+        try:
+            yield
+        finally:
+            _ANNOUNCED.reset(token)
+
+    def customer_sign_in(self, error: AuthError, sign_in: Callable[[], _T]) -> _T:
+        """Run a customer sign-in that the partner's error led to.
+
+        Args:
+            error: The partner's error.
+            sign_in: The request through :attr:`customer`.
+
+        Returns:
+            What ``sign_in`` returned.
+
+        Raises:
+            AuthError: The customer's error, carrying ``error`` (:func:`with_partner_error`).
+            NetworkError: If Entra ID could not be reached.
+        """
+        with self.announce(error):
+            try:
+                return sign_in()
+            except AuthError as exc:
+                with_partner_error(exc, error)
+                raise
+
+    # ------------------------------------------------------------------ requests on the context
+
+    def _client_id_lock(self, client_id: str) -> threading.Lock:
+        """Return the lock a request on the context itself holds while it chooses.
+
+        Args:
+            client_id: The resolved client id.
+
+        Returns:
+            The lock for ``client_id``.
+        """
+        with self._lock:
+            return self._client_id_locks.setdefault(client_id, threading.Lock())
+
+    def acquire(
+        self,
+        scopes: Iterable[str],
+        client_id: str,
+        claims: str | None,
+        force_refresh: bool,
+    ) -> AccessTokenInfo:
+        """Get a token for a request made on the context itself, choosing its account first.
+
+        A client id with an account chosen uses it. Otherwise the partner sign-in is tried,
+        through :attr:`partner`, and when Entra refuses it (:func:`refused_by_entra`) the
+        customer account signs in, on Entra's consent screen when the partner's error was
+        :class:`ConsentRequired`. The account that gave the token is kept for the client id.
+
+        Args:
+            scopes: Scopes to request.
+            client_id: The resolved client id.
+            claims: Claims challenge to satisfy.
+            force_refresh: Skip cached access tokens.
+
+        Returns:
+            The token with its expiry time and type.
+
+        Raises:
+            AuthError: A partner error that is not Entra's refusal, such as a local error or a
+                5xx; a later refusal of the account chosen; or the customer's error, carrying
+                the partner's (:attr:`AuthError.partner_error`).
+            NetworkError: If Entra ID could not be reached.
+        """
+        scope_list = list(scopes)
+        with self._client_id_lock(client_id):
+            chosen = self.context_for(client_id)
+            if chosen is not None:
+                return chosen.acquire_token(
+                    scope_list, client_id=client_id, claims=claims, force_refresh=force_refresh
+                )
+            partner_error = self.straight_to_customer()
+            if partner_error is None and self.partner is not None:
+                try:
+                    token = self.partner.acquire_token(
+                        scope_list, client_id=client_id, claims=claims, force_refresh=force_refresh
+                    )
+                except AuthError as exc:
+                    if not refused_by_entra(exc):
+                        raise
+                    partner_error = exc
+                else:
+                    self.choose(client_id, self.partner, None)
+                    return token
+            if partner_error is None:  # pragma: no cover (no partner view means skipped is set)
+                raise AuthError("The customer context has neither a partner view nor a reason")
+            consent = isinstance(partner_error, ConsentRequired)
+            token = self.customer_sign_in(
+                partner_error,
+                lambda: self.customer._acquire(
+                    scope_list,
+                    client_id,
+                    claims,
+                    force_refresh or consent,
+                    pick_account=False,
+                    consent=consent,
+                ),
+            )
+            self.choose(client_id, self.customer, partner_error)
+            return token
+
+    def login(
+        self,
+        client_id: str,
+        scopes: Iterable[str],
+        pick_account: bool,
+        reauthenticate: bool,
+        consent: bool,
+    ) -> None:
+        """Sign in now, for a request made on the context itself.
+
+        Without an option, the client id gets its token as at a first request (:meth:`acquire`).
+        ``pick_account``, ``reauthenticate`` and ``consent`` open a window in the customer
+        tenant, which only the customer account can: they sign it in and fix the client id to
+        it.
+
+        Args:
+            client_id: The resolved client id.
+            scopes: Scopes to request.
+            pick_account: Show the account picker.
+            reauthenticate: Have Entra ask for the password again.
+            consent: Have Entra show its consent screen.
+
+        Raises:
+            ValueError: If more than one option is set, or one is set for a client id that
+                uses the partner account, which it would switch.
+            AuthError: If the sign-in failed.
+            NetworkError: If Entra ID could not be reached.
+        """
+        if pick_account + reauthenticate + consent > 1:
+            raise ValueError("Only one of pick_account, reauthenticate and consent can be set")
+        if not (pick_account or reauthenticate or consent):
+            self.acquire(scopes, client_id, None, False)
+            return
+        with self._client_id_lock(client_id):
+            chosen = self.context_for(client_id)
+            if chosen is not None and chosen is not self.customer:
+                raise ValueError(
+                    f"Client id {client_id} uses the partner account in this context; "
+                    "pick_account, reauthenticate and consent sign in the customer account "
+                    f"{self.customer.username}, and would switch it."
+                )
+            self.customer.login(
+                client_id=client_id,
+                scopes=scopes,
+                pick_account=pick_account,
+                reauthenticate=reauthenticate,
+                consent=consent,
+            )
+            if chosen is None:
+                self.choose(client_id, self.customer, self.skipped)

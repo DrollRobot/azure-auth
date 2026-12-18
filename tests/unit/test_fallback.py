@@ -1,10 +1,12 @@
-"""Tests for the GDAP fallback: its error helpers, the shared partner sign-in, the partner view."""
+"""Tests for the GDAP fallback: its helpers, the partner sign-in, and the customer context."""
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
+from typing import Any
 
 import pytest
 import requests
@@ -24,10 +26,19 @@ from azure_auth.auth.errors import (
     refused_by_entra,
     with_partner_error,
 )
-from azure_auth.clouds import COMMERCIAL
+from azure_auth.clouds import COMMERCIAL, US_GOV
+from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
 from azure_auth.errors import NetworkError
 from tests.fakes import Call, FakeMsal, Result, error_result, tenant_guid, token_result
-from tests.fallback_fakes import CUSTOMER_GUID, PARTNER_USER, Routes, install, interactive_calls
+from tests.fallback_fakes import (
+    CUSTOMER,
+    CUSTOMER_GUID,
+    CUSTOMER_USER,
+    PARTNER_USER,
+    Routes,
+    install,
+    interactive_calls,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -690,3 +701,452 @@ def test_the_quiet_view_says_when_the_partner_has_no_saved_sign_in(
         "first. The partner has no saved sign-in for this application."
     )
     assert fake_msal.methods() == ["silent"]
+
+
+# ---------------------------------------------------------------- the customer context
+
+# The client id a request on the context itself resolves to when it names none.
+ARM_CLIENT = AZURE_POWERSHELL_CLIENT_ID
+
+
+def partner_home() -> AuthContext:
+    """Build the partner's home context.
+
+    Returns:
+        The context.
+    """
+    return AuthContext(TENANT, username=PARTNER_USER)
+
+
+def customer_context(home: AuthContext | None = None, **settings: Any) -> AuthContext:
+    """Build a customer context that falls back to the customer account.
+
+    Args:
+        home: The partner's home context; a new one when ``None``.
+        **settings: More arguments for ``get_tenant_context()``.
+
+    Returns:
+        The context.
+    """
+    home = home or partner_home()
+    return home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, **settings)
+
+
+def accounts_used(fake_msal: FakeMsal) -> list[str]:
+    """List the account each MSAL call was made for, in order.
+
+    Args:
+        fake_msal: The fake ``msal`` module.
+
+    Returns:
+        The username of each call's account, or of its login hint for a sign-in.
+    """
+    return [
+        str(call.kwargs.get("account", {}).get("username") or call.kwargs.get("login_hint"))
+        for call in fake_msal.calls
+    ]
+
+
+def refuse_the_partner(routes: Routes) -> None:
+    """Have the customer tenant refuse the partner (AADSTS50020) while its home still works.
+
+    Args:
+        routes: The scripts.
+    """
+    routes.partner_here = lambda call: refusal(50020)
+    routes.partner_home = lambda call: token_result("home-token")
+
+
+@pytest.mark.parametrize(
+    "partner",
+    [
+        lambda: AuthContext(TENANT, client_id="app", client_secret="secret"),
+        lambda: AuthContext(TENANT, managed_identity=True),
+    ],
+    ids=["app-flow", "managed-identity"],
+)
+def test_username_on_an_app_flow_or_a_managed_identity_is_refused(
+    fake_msal: FakeMsal, partner: Callable[[], AuthContext]
+) -> None:
+    """GDAP roles do not apply to application tokens: there is no partner sign-in to try."""
+    with pytest.raises(ValueError, match="username"):
+        partner().get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER)
+
+
+def test_the_same_tenant_and_username_give_the_same_context(fake_msal: FakeMsal) -> None:
+    """By GUID or by name, in any case of the username, naming the partner's cloud or not."""
+    home = partner_home()
+    auth = customer_context(home)
+    assert home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER.upper()) is auth
+    assert home.get_tenant_context(CUSTOMER, username=CUSTOMER_USER) is auth
+    assert customer_context(home, cloud="Commercial") is auth
+
+
+def test_another_username_gives_another_context(fake_msal: FakeMsal) -> None:
+    """Each customer account has its own context, and the plain context is apart from both."""
+    home = partner_home()
+    auth = customer_context(home)
+    other = home.get_tenant_context(CUSTOMER_GUID, username="other@fabrikam.com")
+    assert other is not auth
+    assert other._choices is not None
+    assert other._choices.customer.username == "other@fabrikam.com"
+    assert home.get_tenant_context(CUSTOMER_GUID) not in (auth, other)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"cloud": "USGov"}, {"before_browser_opens": lambda: None}, {"retry_partner": False}],
+    ids=["cloud", "before_browser_opens", "retry_partner"],
+)
+def test_the_same_tenant_and_username_with_other_settings_are_refused(
+    fake_msal: FakeMsal, settings: dict[str, Any]
+) -> None:
+    """The context already made for the account would not do what the call asks."""
+    home = partner_home()
+    customer_context(home)
+    with pytest.raises(ValueError, match=next(iter(settings))):
+        customer_context(home, **settings)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"cloud": "USGov"}, {"before_browser_opens": lambda: None}, {"retry_partner": False}],
+    ids=["cloud", "before_browser_opens", "retry_partner"],
+)
+def test_settings_without_a_username_are_refused(
+    fake_msal: FakeMsal, settings: dict[str, Any]
+) -> None:
+    """These settings are about the customer sign-in, which needs a customer account."""
+    with pytest.raises(ValueError, match="username"):
+        partner_home().get_tenant_context(CUSTOMER_GUID, **settings)
+
+
+def test_an_empty_username_is_refused(fake_msal: FakeMsal) -> None:
+    """An empty username names no account to fall back to."""
+    with pytest.raises(ValueError, match="username"):
+        partner_home().get_tenant_context(CUSTOMER_GUID, username="")
+
+
+def test_the_customer_context_copies_the_partners_settings(fake_msal: FakeMsal) -> None:
+    """The customer sign-in shares the partner's cache and settings; only its account differs."""
+    home = AuthContext(
+        TENANT,
+        username=PARTNER_USER,
+        client_id="app",
+        browser="firefox",
+        browser_timeout=30,
+        lookup_clouds=["Commercial"],
+        before_browser_opens=lambda: None,
+    )
+    called: list[str] = []
+    auth = customer_context(home, before_browser_opens=lambda: called.append("customer"))
+    assert auth._choices is not None
+    customer = auth._choices.customer
+    given, partner = customer._given, home._given
+    assert given.cache is partner.cache
+    assert (given.client_id, given.browser, given.browser_timeout, given.lookup_clouds) == (
+        partner.client_id,
+        partner.browser,
+        partner.browser_timeout,
+        partner.lookup_clouds,
+    )
+    assert (given.broker, given.broker_fallback) == (partner.broker, partner.broker_fallback)
+    assert customer.username == CUSTOMER_USER
+    assert customer.tenant.guid == CUSTOMER_GUID
+    assert customer._can_prompt is True
+    assert customer.home is customer
+    # The window hook is the caller's, not the partner's.
+    assert given.before_browser_opens is not None
+    given.before_browser_opens()
+    assert called == ["customer"]
+    # The context returned is a GDAP context of the partner's.
+    assert auth.tenant.guid == CUSTOMER_GUID
+    assert auth._can_prompt is False
+    assert auth.home is home
+    assert auth._given is home._given
+    assert home._choices is None
+
+
+def test_a_plain_context_for_the_same_tenant_still_never_prompts(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A plain GDAP context beside one with a fallback keeps today's behavior and no choice."""
+    refuse_the_partner(routes)
+    home = partner_home()
+    auth = customer_context(home)
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert auth.username_for("app") == CUSTOMER_USER
+
+    plain = home.get_tenant_context(CUSTOMER_GUID)
+    windows = len(interactive_calls(fake_msal))
+    with pytest.raises(InteractionRequired):
+        plain.acquire_token([ARM_SCOPE], client_id="app")
+    assert len(interactive_calls(fake_msal)) == windows
+    assert plain._choices is None
+    assert plain.username_for("app") == PARTNER_USER
+    assert plain.partner_error_for("app") is None
+
+
+def test_a_request_the_partner_can_serve_uses_the_partner_account(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner sign-in works: the client id uses the partner account, and nothing else."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    auth = customer_context()
+    assert auth.username_for(ARM_CLIENT) is None
+    assert auth.acquire_token([ARM_SCOPE]).token == "partner-token"
+    assert auth.username_for(ARM_CLIENT) == PARTNER_USER
+    assert auth.partner_error_for(ARM_CLIENT) is None
+    assert accounts_used(fake_msal) == [PARTNER_USER]
+
+
+def test_a_refused_partner_falls_back_to_the_customer_account(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """Entra refuses the partner (invalid_grant, AADSTS50020): the customer account signs in."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context()
+    assert auth.acquire_token([ARM_SCOPE], client_id="app").token == "customer-token"
+    assert auth.username_for("app") == CUSTOMER_USER
+    partner_error = auth.partner_error_for("app")
+    assert partner_error is not None
+    assert partner_error.error == "invalid_grant"
+    assert partner_error.error_codes == {50020}
+    assert accounts_used(fake_msal) == [PARTNER_USER, PARTNER_USER, CUSTOMER_USER]
+
+
+def test_missing_consent_opens_the_consent_screen_for_the_customer(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The partner lacks consent: the customer account signs in on Entra's consent screen."""
+    routes.partner_here = lambda call: refusal(65001)
+    auth = customer_context()
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert interactive_calls(fake_msal)[-1] == (CUSTOMER_GUID, "consent")
+    assert isinstance(auth.partner_error_for("app"), ConsentRequired)
+    assert auth.username_for("app") == CUSTOMER_USER
+
+
+@pytest.mark.parametrize(
+    ("answer", "raised"),
+    [(unreachable, NetworkError), (server_error, AuthError)],
+    ids=["network", "server-error"],
+)
+def test_a_network_error_or_a_server_error_is_raised_without_a_fallback(
+    fake_msal: FakeMsal,
+    routes: Routes,
+    answer: Callable[[Call], Result],
+    raised: type[Exception],
+) -> None:
+    """A failure that says nothing about GDAP is raised, and no account is chosen."""
+    routes.partner_here = answer
+    auth = customer_context()
+    with pytest.raises(raised) as caught:
+        auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert type(caught.value) is raised
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for("app") is None
+
+
+def test_a_locked_keyring_is_raised_without_a_fallback(fake_msal: FakeMsal, routes: Routes) -> None:
+    """A local error is raised: the customer sign-in would use the same cache."""
+    routes.partner_here = locked
+    auth = customer_context()
+    with pytest.raises(KeyringLocked):
+        auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for("app") is None
+
+
+def test_a_client_id_keeps_the_account_that_worked(fake_msal: FakeMsal, routes: Routes) -> None:
+    """After the fallback, the next request for the client id asks the partner nothing."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context()
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    calls = len(fake_msal.calls)
+    auth.acquire_token([GRAPH_SCOPE], client_id="app")
+    assert accounts_used(fake_msal)[calls:] == [CUSTOMER_USER]
+
+
+def test_a_later_refusal_is_raised_and_does_not_switch_accounts(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A client id that uses the partner keeps it; a later refusal is raised, not answered."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    routes.partner_home = lambda call: token_result("home-token")
+    auth = customer_context()
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    routes.partner_here = lambda call: refusal(50020)
+    with pytest.raises(InteractionRequired):
+        auth.acquire_token([GRAPH_SCOPE], client_id="app")
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for("app") == PARTNER_USER
+
+
+def test_both_sign_ins_failing_raise_the_customer_error_with_the_partner_error(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The customer's error is raised, and carries the partner's."""
+    refuse_the_partner(routes)
+    routes.sign_in = lambda call: error_result("access_denied")
+    auth = customer_context()
+    with pytest.raises(AuthError) as caught:
+        auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert str(caught.value).startswith("partner: ")
+    assert caught.value.partner_error is not None
+    assert caught.value.partner_error.error_codes == {50020}
+    assert "; customer: access_denied" in str(caught.value)
+    assert auth.username_for("app") is None
+
+
+def test_the_partner_error_is_logged_before_the_customer_window(
+    fake_msal: FakeMsal, routes: Routes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Right before the customer window, the partner's error is logged with the customer account."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    refuse_the_partner(routes)
+    logged_at_window: list[bool] = []
+    hooked: list[bool] = []
+
+    def sign_in(call: Call) -> Result:
+        """Note whether the line was logged by the time the window opened."""
+        logged_at_window.append("invalid_grant" in caplog.text)
+        return token_result("customer-token")
+
+    routes.sign_in = sign_in
+    auth = customer_context(
+        before_browser_opens=lambda: hooked.append("invalid_grant" in caplog.text)
+    )
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    assert CUSTOMER_USER in caplog.text
+    assert "invalid_grant" in caplog.text
+    assert CUSTOMER_GUID in caplog.text
+    assert logged_at_window == [True]
+    assert hooked == [True]
+    assert [record.levelno for record in caplog.records] == [logging.INFO]
+
+
+def test_no_line_is_logged_when_the_cache_answers_the_customer(
+    fake_msal: FakeMsal, routes: Routes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cached customer token answers the fallback with no window, and nothing is logged."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context()
+    assert auth.acquire_token([ARM_SCOPE], client_id="app").token == "customer-token"
+    assert interactive_calls(fake_msal) == []
+    assert caplog.records == []
+
+
+def test_without_retry_partner_later_requests_go_straight_to_the_customer(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """After the first fallback, other client ids skip the partner and carry its error."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context(retry_partner=False)
+    auth.acquire_token([ARM_SCOPE], client_id="app")
+    calls = len(fake_msal.calls)
+    auth.acquire_token([ARM_SCOPE], client_id="other")
+    assert accounts_used(fake_msal)[calls:] == [CUSTOMER_USER]
+    assert auth.username_for("other") == CUSTOMER_USER
+    assert auth.partner_error_for("other") is auth.partner_error_for("app")
+
+
+def test_without_retry_partner_a_login_option_also_skips_the_partner_later(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A login option that chose the customer counts as the first fallback too."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context(retry_partner=False)
+    auth.login(client_id="app", scopes=[ARM_SCOPE], reauthenticate=True)
+    calls = len(fake_msal.calls)
+    auth.acquire_token([ARM_SCOPE], client_id="other")
+    assert accounts_used(fake_msal)[calls:] == [CUSTOMER_USER]
+    assert auth.username_for("other") == CUSTOMER_USER
+    assert "retry_partner" in str(auth.partner_error_for("other"))
+
+
+def test_a_customer_in_another_cloud_never_tries_the_partner(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A customer in another cloud than the partner's uses the customer sign-in there."""
+    routes.customer = lambda call: token_result("customer-token")
+    auth = customer_context(cloud="USGov")
+    assert auth.tenant.cloud is US_GOV
+    assert auth._choices is not None
+    assert auth._choices.partner is None
+    assert auth._choices.quiet is None
+    assert auth.acquire_token([US_GOV.arm + "/.default"], client_id="app").token == (
+        "customer-token"
+    )
+    assert accounts_used(fake_msal) == [CUSTOMER_USER]
+    assert fake_msal.calls[0].app.authority.startswith(US_GOV.authority_host.rstrip("/"))
+    assert auth.username_for("app") == CUSTOMER_USER
+    assert "cloud" in str(auth.partner_error_for("app"))
+
+
+def test_a_silent_request_before_any_choice_uses_the_partner_and_chooses_nothing(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A silent request goes to the partner account, opens nothing, and fixes no account."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    auth = customer_context()
+    assert auth.acquire_token_silently([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert auth.username_for("app") is None
+
+    refuse_the_partner(routes)
+    with pytest.raises(InteractionRequired):
+        auth.acquire_token_silently([GRAPH_SCOPE], client_id="app", force_refresh=True)
+    assert accounts_used(fake_msal) == [PARTNER_USER, PARTNER_USER]
+    assert interactive_calls(fake_msal) == []
+    assert auth.username_for("app") is None
+
+
+@pytest.mark.parametrize(
+    ("option", "prompt"),
+    [("pick_account", "select_account"), ("reauthenticate", "login"), ("consent", "consent")],
+)
+def test_login_options_go_to_the_customer_account(
+    fake_msal: FakeMsal, routes: Routes, option: str, prompt: str
+) -> None:
+    """A window in the customer tenant is the customer account's, and fixes the client id to it."""
+    auth = customer_context()
+    auth.login(client_id="app", scopes=[ARM_SCOPE], **{option: True})
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, prompt)]
+    assert PARTNER_USER not in accounts_used(fake_msal)
+    assert auth.username_for("app") == CUSTOMER_USER
+    assert auth.partner_error_for("app") is None
+
+
+def test_login_options_after_the_partner_was_chosen_are_refused(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """A client id that uses the partner account cannot be switched by a login option."""
+    routes.partner_here = lambda call: token_result("partner-token")
+    auth = customer_context()
+    auth.login(client_id="app", scopes=[ARM_SCOPE])
+    assert auth.username_for("app") == PARTNER_USER
+    with pytest.raises(ValueError, match="partner account"):
+        auth.login(client_id="app", scopes=[ARM_SCOPE], consent=True)
+    assert interactive_calls(fake_msal) == []
+    assert auth.username_for("app") == PARTNER_USER
+
+
+@pytest.mark.anyio
+async def test_the_async_view_answers_the_same(fake_msal: FakeMsal, routes: Routes) -> None:
+    """The async view builds the same context and reads the same choices."""
+    refuse_the_partner(routes)
+    routes.customer = lambda call: token_result("customer-token")
+    home = partner_home()
+    aio = home.aio.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER)
+    assert aio is customer_context(home).aio
+    assert aio.username_for("app") is None
+    assert (await aio.acquire_token([ARM_SCOPE], client_id="app")).token == "customer-token"
+    assert aio.username_for("app") == CUSTOMER_USER
+    assert aio.partner_error_for("app") is aio.sync.partner_error_for("app")
+    assert aio.partner_error_for("app") is not None
