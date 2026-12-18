@@ -17,6 +17,7 @@ from azure_auth import AuthContext
 from azure_auth.auth.errors import AuthError
 from azure_auth.clients import ArmClient, ExchangeClient, GraphClient
 from azure_auth.clients.invoke_command import SYSTEM_MAILBOX
+from azure_auth.clouds import US_GOV
 from azure_auth.errors import NetworkError
 from tests.fake_http import Recorder, ok
 from tests.fakes import IDP, Call, FakeMsal, Result, error_result, tenant_guid, token_result
@@ -426,3 +427,61 @@ async def test_login_through_with_consent_opens_the_consent_screen_only(
     assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent")]
     assert fake_msal.methods() == ["interactive"]
     assert auth.username_for(arm) is None
+
+
+async def test_a_first_token_with_a_forced_refresh_asks_nothing_after_the_consent_screen(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The consent screen's token is fresh: no refresh follows it, which Entra may refuse."""
+    routes.partner_here = lambda call: refusal(65001)
+    arm = ArmClient(auth)
+
+    await arm._token(force_refresh=True)
+
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent")]
+    assert fake_msal.methods()[-1] == "interactive"
+    assert auth.username_for(arm) == CUSTOMER_USER
+
+
+async def test_without_retry_partner_a_later_client_goes_straight_to_the_customer(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """After the first fallback, a later client opens no partner window and skips the partner."""
+
+    def sign_in(call: Call) -> Result:
+        """Leave every partner window unanswered by closing it."""
+        return error_result("access_denied")
+
+    routes.sign_in = sign_in
+    routes.customer = lambda call: token_result("customer-token")
+    home = AuthContext(PARTNER_TENANT, username=PARTNER_USER)
+    auth = home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, retry_partner=False)
+    first = ArmClient(auth)
+    await first.login()
+    calls = len(fake_msal.calls)
+
+    later = GraphClient(auth)
+    await later.login()
+
+    assert interactive_calls(fake_msal) == [(PARTNER_GUID, None)]
+    assert accounts_used(fake_msal)[calls:] == [CUSTOMER_USER]
+    assert auth.username_for(later) == CUSTOMER_USER
+    assert auth.partner_error_for(later) is auth.partner_error_for(first)
+    assert auth.partner_error_for(later) is not None
+
+
+async def test_a_client_of_a_customer_in_another_cloud_never_tries_the_partner(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """In another cloud than the partner's, a client uses the customer sign-in there."""
+    routes.customer = lambda call: token_result("customer-token")
+    home = AuthContext(PARTNER_TENANT, username=PARTNER_USER)
+    auth = home.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER, cloud="USGov")
+    arm = ArmClient(auth, client_id="app")
+
+    await arm.login()
+
+    assert accounts_used(fake_msal) == [CUSTOMER_USER]
+    assert fake_msal.calls[0].app.authority.startswith(US_GOV.authority_host.rstrip("/"))
+    assert auth.username_for(arm) == CUSTOMER_USER
+    assert "cloud" in str(auth.partner_error_for(arm))

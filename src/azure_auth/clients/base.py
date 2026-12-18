@@ -306,6 +306,9 @@ class ResourceClient:
             if chosen is None and isinstance(choices.error_for(self), ConsentRequired):
                 # The fallback has just signed the customer in on the consent screen. Entra
                 # issued that token, and can refuse a refresh for a second or two after it.
+                # This relies on _customer_token taking the token the consent sign-in left in
+                # the customer context's memory, which marks it as cached (_issued_by_entra
+                # false), so the check below would ask Entra again.
                 return
         used = self._auth._context_for(self)
         if fresh and not used._issued_by_entra(self._scopes, self._client_id):
@@ -456,11 +459,16 @@ class ResourceClient:
         auth = choices.customer
         with choices.announce(error):
             try:
-                if isinstance(error, ConsentRequired):
+                consent = isinstance(error, ConsentRequired)
+                if consent:
                     await auth.aio.login(
                         client_id=self._client_id, scopes=self._scopes, consent=True
                     )
-                token = await self._token_from(auth, claims=claims, force_refresh=force_refresh)
+                # The consent screen's token is fresh, and Entra can refuse a refresh for a
+                # second or two after a consent: take that token, as the sign-in left it.
+                token = await self._token_from(
+                    auth, claims=claims, force_refresh=force_refresh and not consent
+                )
             except AuthError as exc:
                 with_partner_error(exc, error, tried=error is not choices.skipped)
                 raise

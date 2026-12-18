@@ -19,6 +19,7 @@ an edit to an asynchronous client or test that is not mirrored fails the test su
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import shutil
 import subprocess
@@ -132,12 +133,40 @@ def transform(origin: str, source: str) -> str:
             seen_time = True
         kept.append(line)
     text = "".join(kept)
-    # ``asyncio.Lock`` became ``threading.Lock``; import ``threading`` before the first import
-    # after ``from __future__``. Ruff sorts the imports afterwards.
+    # ``asyncio.Lock`` became ``threading.Lock``; ruff sorts the import added for it afterwards.
     if re.search(r"\bthreading\.", text) and not re.search(r"^import threading$", text, re.M):
-        first_import = re.compile(r"^(?=import |from (?!__future__ ))", re.M)
-        text = first_import.sub("import threading\n", text, count=1)
+        text = _with_threading_import(text)
     return HEADER.format(source=origin) + text
+
+
+def _with_threading_import(source: str) -> str:
+    """Add ``import threading`` to a module, where an import statement may stand.
+
+    The place is found from the module's syntax tree, so a docstring line that reads like an
+    import is never taken for one.
+
+    Args:
+        source: Source code of the module.
+
+    Returns:
+        The source with ``import threading`` after the last ``from __future__`` import, or,
+        without one, before the first import statement, else before the first statement after
+        the docstring.
+    """
+    tree = ast.parse(source)
+    body = tree.body
+    future = [
+        node for node in body if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+    ]
+    lines = source.splitlines(keepends=True)
+    if future:
+        index = max(node.end_lineno or node.lineno for node in future)
+    else:
+        imports = [node for node in body if isinstance(node, ast.Import | ast.ImportFrom)]
+        statements = body[1:] if ast.get_docstring(tree) is not None else body
+        first = imports[0] if imports else (statements[0] if statements else None)
+        index = len(lines) if first is None else first.lineno - 1
+    return "".join([*lines[:index], "import threading\n", *lines[index:]])
 
 
 def generate(mirror: Mirror, target: Path) -> None:
