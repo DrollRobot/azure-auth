@@ -941,6 +941,19 @@ def test_delete_cache_works_on_a_plain_text_default_keyring(
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_cache_opened_to_be_deleted_is_not_kept_for_later_use(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # delete_cache() opens a cache without the plain-text check. A cache opened after it, in
+    # the same process, is opened with the check, not handed that one.
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+    path = tmp_path / "cache.bin"
+    delete_cache(path)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", path)
+
+
 def test_an_open_cache_is_deleted_from_a_plain_text_default_keyring(
     keyring: _Keyring, folders: _Folders, tmp_path: Path
 ) -> None:

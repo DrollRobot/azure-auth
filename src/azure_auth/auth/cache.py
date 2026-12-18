@@ -136,8 +136,8 @@ class _SecretServicePersistence:
     uses that same collection, so the alias moving during the call, or during the unlock
     prompt, cannot send the tokens to a keyring that was not checked. A collection in plain
     text is refused (:func:`_plain_text_keyring_file`). Each call checks again: the default
-    can be changed while the process runs. Deleting is never refused: it only takes tokens
-    out (:meth:`delete_secret`).
+    can be changed while the process runs. Deleting is not refused for this: it only takes
+    tokens out (:meth:`delete_secret`).
 
     The check is best effort, and fails open. A keyring with no file of GNOME Keyring's, such
     as one of KWallet or KeePassXC, or GNOME Keyring's in-memory ``session`` collection, is
@@ -842,10 +842,13 @@ def _shared_disk_cache(
         path: The cache file, with ``~`` expanded.
         keyring_unlock_prompt: Linux only: what to do when the keyring is locked.
         refuse_plain_text: Linux only: refuse a plain-text default keyring when opening.
-            False to open it for deleting.
+            False to open it for deleting: a cache not open yet is then opened without the
+            check, and not kept for this process, so a context opening the file later opens
+            it with the check, instead of being handed this one.
 
     Returns:
-        The cache every context naming the file shares.
+        The cache every context naming the file shares, or, opened for deleting, the cache
+        open already or a new one of its own.
 
     Raises:
         CacheEncryptionUnavailable: If the platform cannot encrypt the file.
@@ -856,9 +859,9 @@ def _shared_disk_cache(
     with _disk_caches_guard:
         cache = _disk_caches.get(key)
         if cache is None:
-            cache = _disk_caches[key] = _open_disk_cache(
-                path, keyring_unlock_prompt, refuse_plain_text
-            )
+            cache = _open_disk_cache(path, keyring_unlock_prompt, refuse_plain_text)
+            if refuse_plain_text:
+                _disk_caches[key] = cache
         elif cache.keyring_unlock_prompt not in (None, keyring_unlock_prompt):
             raise ValueError(
                 f"The token cache {path} is already open in this process with "
