@@ -667,3 +667,60 @@ def test_lookup_user_gives_the_personal_account_tenant_for_a_consumer_domain() -
     assert tenant == Tenant(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
     assert PERSONAL_ACCOUNT_TENANT == "9188040d-6c67-4c5b-b112-36a304b66dad"
     assert all(REALM_PATH in url for url in recorder.urls())
+
+
+# A host outside the account's cloud: the domain as typed, and no ConsumerDomain.
+OTHER_CLOUD = {"NameSpaceType": "CloudFederated", "cloud_instance_name": "microsoftonline.com"}
+
+
+def answers_after(event: threading.Event, reply: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+    """Answer ``reply`` once ``event`` is set: the other host has answered first."""
+
+    def answer() -> dict[str, Any]:
+        assert event.wait(timeout=5)
+        return reply
+
+    return answer
+
+
+def answers_first(event: threading.Event, reply: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+    """Answer ``reply`` and set ``event``."""
+
+    def answer() -> dict[str, Any]:
+        event.set()
+        return reply
+
+    return answer
+
+
+def test_the_accounts_own_cloud_wins_over_a_reply_from_another_cloud() -> None:
+    # Measured 2026-12-18: the US government host gives the subdomain as typed.
+    first = threading.Event()
+    recorder = realm_by_host(
+        {
+            US: answers_first(first, {**OTHER_CLOUD, "DomainName": "foo.microsoft.com"}),
+            COM: answers_after(first, {**MANAGED, "DomainName": "microsoft.com"}),
+        }
+    )
+    realm = look_up_user_realm("nobody@foo.microsoft.com", transport=recorder.transport)
+    assert realm.domain == "microsoft.com"
+
+
+def test_a_consumer_reply_wins_over_a_reply_from_another_cloud() -> None:
+    first = threading.Event()
+    recorder = realm_by_host(
+        {
+            US: answers_first(first, {**OTHER_CLOUD, "DomainName": "gmail.com"}),
+            COM: answers_after(first, CONSUMER),
+        }
+    )
+    realm = look_up_user_realm("someone@gmail.com", transport=recorder.transport)
+    assert realm == UserRealm(domain="live.com", consumer=True)
+
+
+def test_with_only_replies_from_another_cloud_their_domain_is_used() -> None:
+    # A China account, with the China host not asked.
+    reply = {**OTHER_CLOUD, "DomainName": "contoso.cn"}
+    recorder = realm_by_host({COM: reply, US: reply})
+    realm = look_up_user_realm("admin@contoso.cn", transport=recorder.transport)
+    assert realm == UserRealm(domain="contoso.cn", consumer=False)

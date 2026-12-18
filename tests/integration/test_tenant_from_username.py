@@ -22,11 +22,21 @@ CONTOSO_ID = "22222222-0000-0000-0000-000000000001"
 ARMY_ID = "22222222-0000-0000-0000-000000000002"
 NOT_FOUND = {"error": "invalid_tenant", "error_description": "AADSTS90002: Tenant not found."}
 
-# The user lookup's replies, by username's domain; every host gives the same one.
-REALMS: dict[str, dict[str, Any]] = {
-    "foo.contoso.com": {"NameSpaceType": "Managed", "DomainName": "contoso.com"},
-    "army.example": {"NameSpaceType": "CloudFederated", "DomainName": "army.example"},
-    "gmail.com": {"NameSpaceType": "Federated", "DomainName": "live.com", "ConsumerDomain": True},
+# The user lookup's replies from the host of the account's own cloud, by username's domain.
+# Every other host answers "CloudFederated" with the domain as typed.
+REALMS: dict[str, tuple[str, dict[str, Any]]] = {
+    "foo.contoso.com": (
+        "login.microsoftonline.com",
+        {"NameSpaceType": "Managed", "DomainName": "contoso.com"},
+    ),
+    "army.example": (
+        "login.microsoftonline.us",
+        {"NameSpaceType": "Managed", "DomainName": "army.example"},
+    ),
+    "gmail.com": (
+        "login.microsoftonline.com",
+        {"NameSpaceType": "Federated", "DomainName": "live.com", "ConsumerDomain": True},
+    ),
 }
 
 # The tenant lookup's configurations, by domain.
@@ -47,7 +57,11 @@ def answer(request: httpx2.Request) -> httpx2.Response:
     """Answer the user lookup and the tenant lookup as the real hosts do."""
     path = request.url.path
     if path.startswith("/common/userrealm/"):
-        return ok(REALMS[path.rpartition("@")[2]])
+        domain = path.rpartition("@")[2]
+        home, reply = REALMS[domain]
+        if request.url.host == home:
+            return ok(reply)
+        return ok({"NameSpaceType": "CloudFederated", "DomainName": domain})
     configuration = CONFIGURATIONS.get(path.split("/")[1])
     return ok(configuration) if configuration else ok(NOT_FOUND, status=400)
 

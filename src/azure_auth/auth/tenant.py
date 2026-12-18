@@ -43,9 +43,11 @@ that the account's tenant has verified (``DomainName``) and whether the address 
 Microsoft account (``ConsumerDomain``). Microsoft does not document this endpoint; MSAL calls
 it internally. Measured 2026-12-18:
 
-* Every host answers for every username, and each reply names the same domain. A host that
-  does not know the domain answers ``"NameSpaceType": "Unknown"``: the China host does for a
-  US government account.
+* Every host answers for every username. Only the host of the account's own cloud gives the
+  domain the tenant verified and ``ConsumerDomain``. A host outside it answers
+  ``"NameSpaceType": "CloudFederated"`` with the username's domain as typed, and a host that
+  does not know the domain answers ``"Unknown"``: the China host does for a US government
+  account.
 * For a user principal name, ``DomainName`` is the text after the ``@``. For an address in an
   unverified subdomain it is the verified parent: ``nobody@foo.microsoft.com`` gives
   ``microsoft.com``, whose tenant lookup finds the tenant where ``foo.microsoft.com`` does not.
@@ -54,7 +56,8 @@ it internally. Measured 2026-12-18:
   (:data:`PERSONAL_ACCOUNT_TENANT`), not at the tenant a lookup of ``live.com`` finds.
 
 The user lookup asks the same sign-in hosts as the tenant lookup, at the same time, and takes
-the first reply that names a domain, without waiting for the other hosts.
+the first reply from the account's own cloud, without waiting for the other hosts. When none
+of the hosts asked is in the account's cloud, it takes a ``CloudFederated`` reply's domain.
 """
 
 from __future__ import annotations
@@ -81,6 +84,10 @@ _TENANT_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 # The part of a username before the "@": any character that keeps the URL's path as it is.
 _LOCAL_PART_PATTERN = re.compile(r"[^\s/?#%\\@]+")
+
+# The NameSpaceType of a reply from a host outside the account's cloud. Its DomainName is the
+# username's domain as typed, and it never sets ConsumerDomain.
+_OTHER_CLOUD = "CloudFederated"
 
 # Microsoft's tenant for personal Microsoft accounts, the one the "consumers" address names.
 PERSONAL_ACCOUNT_TENANT = "9188040d-6c67-4c5b-b112-36a304b66dad"
@@ -457,9 +464,11 @@ def look_up_user_realm(
 
     Sends ``/common/userrealm/<username>`` to the sign-in hosts the tenant lookup would ask
     (:meth:`Tenant.lookup` with the same ``cloud`` and ``clouds``), all at once, and returns the
-    first reply that names a domain. It does not wait for the other hosts. A host that cannot be
-    reached is skipped with a warning (logger ``azure_auth.auth.tenant``) that names the
-    username's domain, not the username.
+    first reply from the host of the account's own cloud. It does not wait for the other hosts.
+    When no host asked is in the account's cloud, it returns the domain as a host outside that
+    cloud gives it (``CloudFederated``): the username's domain as typed, never personal. A host
+    that cannot be reached is skipped with a warning (logger ``azure_auth.auth.tenant``) that
+    names the username's domain, not the username.
 
     Args:
         username: The account's user principal name or email address.
@@ -485,6 +494,9 @@ def look_up_user_realm(
     asked = _lookup_clouds(clouds, cloud)
     unexpected: list[str] = []
     unreached: dict[Cloud, httpx2.TransportError] = {}
+    # The first reply from a host outside the account's cloud, used only if no other host
+    # gives one from the account's own cloud.
+    other_cloud: dict[str, Any] | None = None
     # Not a "with" block: leaving one waits for every request, and a host that does not
     # answer would hold the sign-in up to the timeout.
     pool = ThreadPoolExecutor(len(asked), thread_name_prefix="user-lookup")
@@ -510,13 +522,15 @@ def look_up_user_realm(
             except AuthError as error:
                 unexpected.append(str(error))
                 continue
-            if reply is not None:
-                return UserRealm(
-                    domain=str(reply["DomainName"]).lower(),
-                    consumer=reply.get("ConsumerDomain") is True,
-                )
+            if reply is None:
+                continue
+            if reply.get("NameSpaceType") != _OTHER_CLOUD:
+                return _realm(reply)
+            other_cloud = other_cloud or reply
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    if other_cloud is not None:
+        return _realm(other_cloud)
     where = _describe(asked)
     if unexpected:
         raise AuthError(
@@ -534,6 +548,20 @@ def look_up_user_realm(
     raise TenantNotFound(
         f"No tenant was found for {username!r} in {where}; give tenant= to sign in",
         name=username,
+    )
+
+
+def _realm(reply: Mapping[str, Any]) -> UserRealm:
+    """Read what the user lookup needs out of a reply that names a domain.
+
+    Args:
+        reply: The reply, from :func:`_fetch_realm`.
+
+    Returns:
+        The domain, in lower case, and whether the address is a personal account's.
+    """
+    return UserRealm(
+        domain=str(reply["DomainName"]).lower(), consumer=reply.get("ConsumerDomain") is True
     )
 
 
