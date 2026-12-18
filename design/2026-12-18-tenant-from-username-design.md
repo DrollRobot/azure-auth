@@ -46,7 +46,7 @@ Measured 2026-12-18 against the commercial, US government and China sign-in host
 - `cloud_instance_name` values: `microsoftonline.com` (commercial), `microsoftonline.us` (GCC
   High and DoD both), `partner.microsoftonline.cn` (China).
 - A personal Microsoft account (`gmail.com`, `outlook.com`) gives `"ConsumerDomain": true` and
-  `DomainName: live.com`. A tenant lookup of `live.com` gives tenant `9cd80435-…`, which is not
+  `DomainName: live.com`. A tenant lookup of `live.com` gives tenant `9cd80435-...`, which is not
   the account's tenant. The user's test with a personal account showed `idp` and
   `home_account_id` both naming `9188040d-6c67-4c5b-b112-36a304b66dad`, Microsoft's
   personal-account tenant.
@@ -86,7 +86,7 @@ Microsoft does not document the user lookup. MSAL calls it internally.
 
 1. **Take the domain from the username and run the tenant lookup.** One request, the same as
    today with a domain name. Fails for an address in an unverified subdomain, and for a personal
-   address it finds an unrelated tenant (`gmail.com` gives `9cd80435-…`).
+   address it finds an unrelated tenant (`gmail.com` gives `9cd80435-...`).
 2. **Sign in at the `organizations` address and read the tenant from the token.** No lookup.
    The cloud must be known before sign-in, the tenant GUID is known only after the first token,
    and the token does not tell GCC High from DoD.
@@ -161,7 +161,7 @@ does not name.
 
 - No new `cloud=` argument for a user flow. `Tenant(guid, cloud)` is already the way to skip
   every request.
-- The personal-account case is detected by `ConsumerDomain`, not by the `9cd80435-…` GUID, so
+- The personal-account case is detected by `ConsumerDomain`, not by the `9cd80435-...` GUID, so
   the tenant lookup is skipped.
 - A personal customer account given without a tenant raises `ValueError`.
 
