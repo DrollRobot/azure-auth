@@ -38,6 +38,7 @@ refill the caches it empties.
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Iterator
 from datetime import datetime
@@ -46,7 +47,7 @@ from typing import Any
 
 import pytest
 
-from azure_auth import AuthContext
+from azure_auth import AuthContext, delete_cache
 from azure_auth.auth import cache as cache_module
 from azure_auth.auth.cache import _reminder_file, build_cache, default_cache_path
 from tests.live.support import (
@@ -251,3 +252,23 @@ def cache_path(_live_cache_path: Path) -> Path:
 @pytest.fixture
 def user_auth(cache_path: Path) -> AuthContext:
     return live_user_auth(cache_path)
+
+
+@pytest.fixture
+def throwaway_cache_path(tmp_path: Path) -> Iterator[Path]:
+    """A disk cache file for one test, whose tokens are deleted after it, pass or fail.
+
+    pytest removing its temporary folders does not remove the tokens everywhere: on Linux they
+    are in the keyring, not in the file, so each run would leave a token there for good. After
+    the test, :func:`~azure_auth.delete_cache` deletes them, but only when the test opened the
+    cache: one that skipped or failed first leaves nothing, and needs no keyring to clean up.
+    On macOS the tokens are in the Keychain, which ``delete_cache()`` does not reach.
+
+    Yields:
+        The cache file, which does not exist yet.
+    """
+    path = tmp_path / "cache.bin"
+    yield path
+    opened = os.path.normcase(path.resolve()) in cache_module._disk_caches
+    if opened and sys.platform != "darwin":
+        delete_cache(path)

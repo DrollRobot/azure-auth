@@ -350,7 +350,7 @@ async def test_the_broker_signs_in_with_nobody_at_the_desk(
     make_client: Callable[[AuthContext], ResourceClient],
     application: str,
     read: Callable[[Any], Awaitable[None]],
-    tmp_path: Path,
+    throwaway_cache_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -372,7 +372,7 @@ async def test_the_broker_signs_in_with_nobody_at_the_desk(
     """
     caplog.set_level(logging.DEBUG, logger="msal")
     monkeypatch.setattr("msal.broker._signin_interactively", no_window)
-    cache_path = tmp_path / "cache.bin"
+    cache_path = throwaway_cache_path
     auth = broker_auth(cache_path)
     async with make_client(auth) as client:
         default = windows_default_account(auth, client)
@@ -440,7 +440,9 @@ async def test_a_cancelled_broker_sign_in_opens_no_browser() -> None:
 @needs_gdap_tenant
 @pytest.mark.interactive
 @pytest.mark.regression
-async def test_a_customers_exchange_token_leaves_the_account_findable(tmp_path: Path) -> None:
+async def test_a_customers_exchange_token_leaves_the_account_findable(
+    throwaway_cache_path: Path,
+) -> None:
     """A GDAP customer's Exchange token does not hide the account from later requests.
 
     Through the broker, MSAL saves an account entry for every tenant it gets a token in. A
@@ -451,7 +453,7 @@ async def test_a_customers_exchange_token_leaves_the_account_findable(tmp_path: 
     request past every cached access token, so the account has to be found again. The cache is
     the test's own, so the customer's entries reach no other test.
     """
-    cache_path = tmp_path / "cache.bin"
+    cache_path = throwaway_cache_path
     auth = broker_auth(cache_path)
     async with ExchangeClient(auth) as home:
         ensure_sign_in(home)

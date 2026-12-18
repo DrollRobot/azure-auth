@@ -205,14 +205,16 @@ def test_a_certificate_the_app_does_not_hold_is_refused() -> None:
 
 
 @needs_app
-def test_an_app_token_is_kept_on_disk_until_a_refresh_is_forced(tmp_path: Path) -> None:
+def test_an_app_token_is_kept_on_disk_until_a_refresh_is_forced(
+    throwaway_cache_path: Path,
+) -> None:
     """A second context reading the same disk cache reuses the app token; a forced refresh
     gets a new one from Entra.
 
     Entra issues a different token on every request, so an identical token can only have come
     from the cache.
     """
-    cache_path = tmp_path / "app-cache.bin"
+    cache_path = throwaway_cache_path
     first_run = live_app_auth(cache="disk", cache_path=cache_path)
     scopes = [f"{first_run.tenant.cloud.graph}/.default"]
     issued = first_run.acquire_token(scopes)
