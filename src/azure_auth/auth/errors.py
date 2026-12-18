@@ -219,9 +219,11 @@ class TenantNotFound(AuthError):
 class AmbiguousTenant(AuthError):
     """A tenant id or domain name belongs to a different tenant in each of several clouds.
 
-    Each cloud is a separate directory: a domain can be verified in a commercial tenant and
-    in a China tenant, and a GUID can be both a commercial and a US government tenant. Look
-    the name up with its cloud to choose: ``Tenant.lookup(name, cloud)``.
+    Each cloud has its own directory, so one name can be a tenant in two of them. This is
+    rare. The known cases are names that Microsoft and 21Vianet operate. ``21vianet.com`` is
+    a commercial tenant and a China tenant. ``f8cdef31-a31e-4b4a-93e4-5f571e91255a``, a
+    Microsoft services tenant, is a commercial tenant and a US government tenant. Look the
+    name up with its cloud to choose: ``Tenant.lookup(name, cloud)``.
 
     Attributes:
         name: The tenant id or domain name that was looked up.

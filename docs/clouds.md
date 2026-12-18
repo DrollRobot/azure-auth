@@ -96,8 +96,7 @@ tenant.cloud.graph  # that cloud's Graph
 ## Give a context a `Tenant`
 
 A context also accepts a `Tenant` instead of a string, and then does no lookup. Use this to
-check the tenant before signing in, to pick the right tenant when a name exists in two clouds,
-or to skip the lookup:
+check the tenant before signing in, or to skip the lookup:
 
 ```python
 from azure_auth import AuthContext, Tenant
@@ -108,9 +107,6 @@ tenant = Tenant.lookup("contoso.com")
 if tenant.cloud is CHINA:
     raise SystemExit("no service in this cloud")
 auth = AuthContext(tenant, username="admin@contoso.com")
-
-# A name used by different tenants in two clouds: look it up in the cloud you mean.
-auth = AuthContext(Tenant.lookup("21vianet.com", CHINA), username="admin@21vianet.com")
 
 # GUID and cloud already known: no lookup request.
 auth = AuthContext(Tenant("<tenant GUID>", US_GOV), username="admin@contoso.us")
@@ -129,19 +125,17 @@ The lookup asks the commercial and US government sign-in hosts at the same time,
 the slowest answer. It asks the China host only when you name China. Many networks cannot reach
 the China host, and every lookup would then wait for the full timeout.
 
-The commercial host also finds China tenants, by GUID or domain name. Name China when a name
-belongs to a different tenant in China and in another cloud, such as `21vianet.com`. Without
-China, the lookup returns the other cloud's tenant.
+The commercial host also finds China tenants, by GUID or domain name.
 
 ```python
-# Ask the China host too: a name in two clouds raises AmbiguousTenant.
-tenant = Tenant.lookup("21vianet.com", clouds=[COMMERCIAL, US_GOV, CHINA])
+# Ask the China host too.
+tenant = Tenant.lookup("contoso.cn", clouds=[COMMERCIAL, US_GOV, CHINA])
 
 # Ask only the commercial host.
 auth = AuthContext("contoso.com", username="admin@contoso.com", lookup_clouds=["Commercial"])
 ```
 
-Passing the cloud as the second argument, as in `Tenant.lookup("21vianet.com", CHINA)`, also
+Passing the cloud as the second argument, as in `Tenant.lookup("contoso.cn", CHINA)`, also
 asks that cloud's host. A context's `lookup_clouds` also applies to its `get_tenant_context()`
 lookups.
 
@@ -165,7 +159,7 @@ except NetworkError:
 | Error | Cause |
 |---|---|
 | `TenantNotFound` | No tenant has that id or domain name in any cloud. Given only a username: no sign-in host knows the username's domain. Give the tenant. |
-| `AmbiguousTenant` | Each cloud has its own tenants, so one name can belong to different tenants in two clouds. Look it up in the cloud you mean (above). |
+| `AmbiguousTenant` | The name is a different tenant in two of the clouds asked. This is rare. The known cases are `21vianet.com` (commercial and China) and a Microsoft services tenant GUID (commercial and US government). Look the name up in the cloud you mean, with `Tenant.lookup(name, cloud)`. |
 | `NetworkError` | A host couldn't be reached, and the others didn't find the tenant. An unreachable host is skipped with a warning (logger `azure_auth.auth.tenant`), and the hosts that answered decide the result. |
 | `ValueError` | `common`, `organizations` and `consumers` name no single tenant. Build the `Tenant` yourself (above). |
 

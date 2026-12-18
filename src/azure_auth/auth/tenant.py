@@ -4,12 +4,11 @@ A :class:`Tenant` is everything this package knows about one tenant: its GUID, i
 domain name when one is known, and its OpenID Connect configuration when it was looked up.
 
 The lookup is unauthenticated: ``https://<login host>/<tenant>/v2.0/.well-known/
-openid-configuration`` describes any tenant to anybody. No single sign-in host answers for
-every tenant (measured 2026-09-26 and 09-29, again 2026-10-26):
+openid-configuration`` describes any tenant to anybody. Each sign-in host answers for these
+tenants, by GUID and by domain name (measured 2026-12-18):
 
-* The commercial host answers for commercial and US government tenants, by GUID or by
-  domain name, and for China tenants by GUID; in September it did not know a China domain
-  name, by October it answered for one (``vgc.partner.onmschina.cn``).
+* The commercial host answers for commercial, US government and China tenants. In
+  September 2026 it did not answer for a China domain name.
 * The US government host answers for US government and commercial tenants, not China.
 * The China host answers for China tenants, and falls back to the worldwide directory for
   a name it does not hold, so it answers for commercial tenants too.
@@ -18,19 +17,14 @@ Whichever answers, the configuration describes the tenant's own cloud (the issue
 tenant's sign-in host, ``msgraph_host`` is its Graph), and the cloud is read from it rather
 than from the host that was asked.
 
-One name can be a different tenant in each of two clouds, and each host then answers with
-its own. A domain can be verified in a commercial tenant and in a China tenant
-(``21vianet.com``), and a GUID can be both a commercial and a US government tenant
-(``f8cdef31-a31e-4b4a-93e4-5f571e91255a``: the commercial host answers with the commercial
-one). So more than one sign-in host is asked, and two answers are never merged unless they
-are the same tenant in the same cloud.
+The lookup merges two answers when they are the same tenant in the same cloud. When the
+hosts answer with different tenants, it raises :class:`AmbiguousTenant`. This is rare: the
+known cases are names that Microsoft and 21Vianet operate.
 
 By default the commercial and US government hosts are asked. The China host is asked only
 when the caller names China, in ``cloud`` or ``clouds``. Many networks cannot reach the China
 host, and each lookup would then wait for the full timeout. The commercial host still finds
-a China tenant by GUID or by domain name. A name that is a different tenant in China and in
-another cloud (``21vianet.com``) is then found only in the other cloud, without an
-:class:`AmbiguousTenant` error.
+a China tenant by GUID or by domain name.
 
 The hosts are asked at the same time, so a lookup takes as long as the slowest answer. A
 host that cannot be reached (a network that blocks it, or a timeout) is skipped with a
@@ -284,11 +278,11 @@ class Tenant:
         anybody's.
 
         The commercial and US government sign-in hosts are asked by default, one request
-        each and all at once, because no single host knows every tenant. The China host is
-        asked only when ``cloud`` or ``clouds`` names China. A host that cannot be reached,
-        or does not answer within ``timeout``, is skipped with a warning (logger
-        ``azure_auth.auth.tenant``) and the others decide. A cloud the tenant cannot be in
-        is left out with ``clouds``, so a host that does not answer costs no timeout.
+        each and all at once. The China host is asked only when ``cloud`` or ``clouds``
+        names China. A host that cannot be reached, or does not answer within ``timeout``,
+        is skipped with a warning (logger ``azure_auth.auth.tenant``) and the others decide.
+        A cloud the tenant cannot be in is left out with ``clouds``, so a host that does not
+        answer costs no timeout.
 
         Example:
             >>> tenant = Tenant.lookup("contoso.com")  # doctest: +SKIP
@@ -297,10 +291,9 @@ class Tenant:
 
         Args:
             name: Tenant id (GUID) or any verified domain name.
-            cloud: The cloud to find the tenant in. Needed for a name that is a different
-                tenant in each of two clouds. GCC High and DoD share one directory, so either
-                finds the tenant there. Without ``clouds``, this cloud's host is asked along
-                with the default ones.
+            cloud: The cloud to find the tenant in. Only a tenant in this cloud is returned.
+                GCC High and DoD share one directory, so either finds the tenant there.
+                Without ``clouds``, this cloud's host is asked along with the default ones.
             clouds: The clouds whose sign-in hosts are asked, as :class:`~azure_auth.Cloud`
                 constants or names (``Commercial``, ``USGov``, ``USGovDoD``, ``China``), in
                 the order to ask them. Commercial and US government by default. A tenant in

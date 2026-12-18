@@ -510,9 +510,8 @@ class AuthContext:
                 raises fails the sign-in, and no window opens.
             lookup_clouds: The clouds whose sign-in hosts the lookups ask, here and in
                 :meth:`get_tenant_context`, as :class:`~azure_auth.Cloud` constants or
-                names. Commercial and US government by default. Name China here to find a
-                China tenant whose name is also a tenant in another cloud. Leave out a cloud
-                no tenant of yours is in, so a host that does not answer costs no timeout.
+                names. Commercial and US government by default. Leave out a cloud no tenant
+                of yours is in, so a host that does not answer costs no timeout.
 
         Raises:
             ValueError: If the arguments do not describe exactly one flow, ``browser`` or
