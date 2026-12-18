@@ -10,9 +10,11 @@ keyring in ``tests/unit/test_secret_service_cache.py``.
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import msal
 import pytest
@@ -20,8 +22,13 @@ import pytest
 from azure_auth import delete_cache
 from azure_auth.auth.cache import build_cache
 
+if TYPE_CHECKING:
+    from secretstorage import Collection, Item
+
 _ACCESS_TOKEN = "access-token-that-must-stay-in-the-keyring"
 _CREDENTIAL = msal.TokenCache.CredentialType
+# How many times to list the keyring's items while another worker's vanish mid-listing.
+_LISTING_ATTEMPTS = 5
 
 
 def _unlocked_keyring() -> str | None:
@@ -53,6 +60,39 @@ pytestmark = [
 ]
 
 
+def _items_in(collection: Collection, folder: Path) -> list[Item]:
+    """Return the real keyring's items for the cache files under a folder.
+
+    The keyring is shared: under xdist another worker deletes its own items while this one
+    lists, and secretstorage reads each item it lists, so an item can vanish between the
+    search and the read (``ItemNotFoundException``). The listing is then taken again.
+
+    Args:
+        collection: The default collection.
+        folder: The folder.
+
+    Returns:
+        The items whose ``cache_file`` attribute is under the folder.
+
+    Raises:
+        secretstorage.ItemNotFoundException: If items kept vanishing for every attempt.
+    """
+    import secretstorage
+
+    prefix = str(folder.resolve()) + os.sep
+    for attempt in range(_LISTING_ATTEMPTS):
+        try:
+            return [
+                item
+                for item in collection.search_items({"application": "azure-auth"})
+                if item.get_attributes().get("cache_file", "").startswith(prefix)
+            ]
+        except secretstorage.ItemNotFoundException:
+            if attempt == _LISTING_ATTEMPTS - 1:
+                raise
+    return []  # Not reached: the last attempt returns or raises.
+
+
 def _items_under(folder: Path) -> list[str]:
     """Return the cache files under a folder that have an item in the real keyring.
 
@@ -66,18 +106,15 @@ def _items_under(folder: Path) -> list[str]:
 
     with contextlib.closing(secretstorage.dbus_init()) as connection:
         collection = secretstorage.get_default_collection(connection)
-        found = [
-            item.get_attributes().get("cache_file", "")
-            for item in collection.search_items({"application": "azure-auth"})
-        ]
-    return [name for name in found if name.startswith(str(folder.resolve()))]
+        return [item.get_attributes()["cache_file"] for item in _items_in(collection, folder)]
 
 
 @pytest.fixture
 def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """A folder for cache files, whose keyring items are deleted after the test.
 
-    Starts as a new process would, with no disk cache open.
+    Starts as a new process would, with no disk cache open. Only this test's items are
+    deleted: another worker's, listed alongside, are left to that worker.
     """
     monkeypatch.setattr("azure_auth.auth.cache._disk_caches", {})
     yield tmp_path
@@ -85,9 +122,8 @@ def folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
     with contextlib.closing(secretstorage.dbus_init()) as connection:
         collection = secretstorage.get_default_collection(connection)
-        for item in list(collection.search_items({"application": "azure-auth"})):
-            if item.get_attributes().get("cache_file", "").startswith(str(tmp_path.resolve())):
-                item.delete()
+        for item in _items_in(collection, tmp_path):
+            item.delete()
 
 
 @pytest.fixture
