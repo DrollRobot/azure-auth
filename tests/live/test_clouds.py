@@ -652,25 +652,3 @@ def test_the_test_users_tenant_is_found_from_the_username() -> None:
         assert found.id == PERSONAL_ACCOUNT_TENANT
     else:
         assert found == Tenant.lookup(TENANT)
-
-
-@needs_user
-@needs_graph
-@pytest.mark.interactive
-@pytest.mark.anyio
-async def test_a_work_account_signs_in_with_only_its_username() -> None:
-    if look_up_user_realm(USERNAME).consumer:
-        pytest.skip(
-            "deferred: what a personal account can do at the personal-account tenant "
-            "(design/2026-12-18-tenant-from-username-design.md, Known limits)"
-        )
-    walkthrough(sign_in_step("browser"))
-    auth = AuthContext(
-        username=USERNAME, browser_timeout=SIGN_IN_TIMEOUT_SECONDS, browser=SIGN_IN_BROWSER
-    )
-    async with GraphClient(auth, scopes=["User.Read"]) as graph:
-        await graph.login(pick_account=True)
-        me = await graph.get("/me", params={"$select": "userPrincipalName"})
-
-    assert auth.tenant == Tenant.lookup(TENANT)
-    assert me["userPrincipalName"].lower() == USERNAME.lower()

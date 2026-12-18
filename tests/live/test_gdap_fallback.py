@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import pytest
 
-from azure_auth import AuthContext, AuthError, ExchangeClient, GraphClient
+from azure_auth import AuthContext, AuthError, ExchangeClient, GraphClient, Tenant
 from tests.live.support import (
     GDAP_FALLBACK_TENANT,
     GDAP_FALLBACK_USERNAME,
@@ -114,3 +114,45 @@ async def test_login_all_moves_graph_and_exchange_to_the_customer_account(
     assert guard.requests[0].headers["X-AnchorMailbox"] == f"UPN:{GDAP_FALLBACK_USERNAME}"
     assert organization[0]["id"] == customer.tenant.id
     assert len(config) == 1
+
+
+async def test_the_customer_account_alone_finds_the_customer_tenant_and_reads_graph(
+    user_auth: AuthContext,
+) -> None:
+    """With no customer tenant given, the customer account's username finds it.
+
+    The context made from the username alone is the context for the fallback tenant: Entra
+    refuses the partner there, and the customer account reads Graph, as in
+    :func:`test_a_graph_client_falls_back_to_the_customer_account`.
+    """
+    async with GraphClient(user_auth) as home:
+        ensure_sign_in(home)
+    customer = user_auth.get_tenant_context(username=GDAP_FALLBACK_USERNAME)
+
+    async with GraphClient(customer) as graph:
+        with walkthrough_if_waiting(sign_in_step("browser", GDAP_FALLBACK_USERNAME)):
+            organization = await graph.get_all("/organization", params=ORGANIZATION_ID)
+    user_auth.flush_cache()
+
+    assert customer.tenant == Tenant.lookup(GDAP_FALLBACK_TENANT)
+    assert customer.username_for(graph) == GDAP_FALLBACK_USERNAME
+    assert organization[0]["id"] == customer.tenant.id
+
+
+async def test_the_async_view_finds_the_customer_tenant_from_the_customer_account(
+    user_auth: AuthContext,
+) -> None:
+    """The asynchronous view's ``get_tenant_context(username=...)`` signs in the same way."""
+    async with GraphClient(user_auth) as home:
+        ensure_sign_in(home)
+    customer = user_auth.aio.get_tenant_context(username=GDAP_FALLBACK_USERNAME)
+
+    async with GraphClient(customer.sync) as graph:
+        with walkthrough_if_waiting(sign_in_step("browser", GDAP_FALLBACK_USERNAME)):
+            await customer.login_all(graph)
+        organization = await graph.get_all("/organization", params=ORGANIZATION_ID)
+    user_auth.flush_cache()
+
+    assert customer.sync.tenant == Tenant.lookup(GDAP_FALLBACK_TENANT)
+    assert customer.username_for(graph) == GDAP_FALLBACK_USERNAME
+    assert organization[0]["id"] == customer.sync.tenant.id
