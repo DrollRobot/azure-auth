@@ -42,7 +42,7 @@ containers and in Flatpak sandboxes.
 
 ### A keyring that stores secrets unencrypted
 
-GNOME Keyring keeps a keyring that has no password as a plain-text file, in
+GNOME Keyring keeps a keyring that has no password, or an empty one, as a plain-text file in
 `$XDG_DATA_HOME/keyrings` (by default `~/.local/share/keyrings`). Every secret in it is on disk
 unencrypted. When the default keyring is one, `cache="disk"` raises
 `CacheEncryptionUnavailable` and keeps no token there. To fix it, give the keyring a password,
@@ -50,12 +50,18 @@ for example in Passwords and Keys (Seahorse), or make an encrypted keyring the d
 `cache="memory"`.
 
 The check is made when the context is created and each time the cache reads or writes the
-keyring, since the default keyring can change while the process runs. Keyrings that GNOME
-Keyring does not keep in a file, such as those of KWallet and KeePassXC, are used as before.
+keyring, since the default keyring can change while the process runs.
 
-One case is not caught: an encrypted GNOME keyring whose password is empty. Its file looks
-like any encrypted keyring's, but anyone who can read the file can decrypt it. Give the
-keyring a real password.
+The check is best effort. It looks for GNOME Keyring's file, and a keyring with no file is
+used as before. That is the case for:
+
+- keyrings that GNOME Keyring does not keep, such as those of KWallet and KeePassXC;
+- a process whose `HOME` or `XDG_DATA_HOME` differs from the keyring daemon's, such as one in
+  a Flatpak terminal. It finds no file, and uses the keyring without checking it.
+
+And when GNOME Keyring makes a keyring while a file of the same name is there but could not
+be loaded, it saves the new keyring under another name (`login_1.keyring`) until it restarts.
+Until then the check reads the old file.
 
 The cache is saved in the keyring as a single line, since a line break in a secret makes a
 plain-text GNOME keyring unreadable.

@@ -61,39 +61,70 @@ class _NotFound(_SecretStorageError):
 
 
 class _Keyring:
-    """The Secret Service's default collection, as ``secretstorage`` shows it.
+    """The Secret Service's collections, as ``secretstorage`` shows them.
+
+    Each collection keeps items of its own, found by its object path. The "default" alias
+    points at one of them, and can be moved while the cache is in use.
 
     Attributes:
         available: False when no Secret Service answers on the session bus.
-        locked: Whether the collection is locked.
+        locked: Whether the collections are locked.
         unlock_answer: What the person does with the unlock prompt.
         unlock_requests: How many times the unlock prompt was shown.
-        items: The stored items: their attributes, label and secret.
+        writes: How many items were created.
         locks_after_check: Lock the collection right after it reports whether it is locked,
             as when the person locks it in that moment.
-        collection_path: The object path the "default" alias resolves to, or None when the
-            service cannot resolve it.
+        alias_moves_after_check: Point the alias at this collection right after a collection
+            reports whether it is locked, as when the person changes the default keyring in
+            that moment.
+        collection_path: The collection the "default" alias points at, or None when there is
+            no default keyring yet: then ``get_default_collection`` creates
+            ``created_path``.
+        created_path: The collection ``get_default_collection`` creates.
+        read_alias: False when the service does not answer ``ReadAlias``.
+        collections: Each collection's items, by its object path.
     """
 
     def __init__(self) -> None:
         self.available = True
         self.locked = False
         self.locks_after_check = False
+        self.alias_moves_after_check: str | None = None
         self.unlock_answer: Literal["accept", "dismiss", "ignore"] = "accept"
         self.unlock_requests = 0
-        self.items: list[_Item] = []
+        self.writes = 0
         self.collection_path: str | None = _COLLECTIONS + "login"
+        self.created_path = _COLLECTIONS + "default"
+        self.read_alias = True
+        self.collections: dict[str, list[_Item]] = {}
+
+    @property
+    def items(self) -> list[_Item]:
+        """The items of the collection the alias points at now."""
+        return self.store(self.collection_path or self.created_path)
+
+    def store(self, collection_path: str) -> list[_Item]:
+        """Return a collection's items, by its object path."""
+        return self.collections.setdefault(collection_path, [])
 
     def secrets(self) -> list[str]:
-        """Return every stored secret, as text."""
+        """Return every secret in the collection the alias points at, as text."""
         return [item.secret.decode("utf-8") for item in self.items]
 
 
 class _Item:
     """A keyring item, as ``secretstorage.Item`` shows it."""
 
-    def __init__(self, keyring: _Keyring, label: str, attributes: dict[str, str], secret: bytes):
+    def __init__(
+        self,
+        keyring: _Keyring,
+        store: list[_Item],
+        label: str,
+        attributes: dict[str, str],
+        secret: bytes,
+    ) -> None:
         self._keyring = keyring
+        self._store = store
         self.label = label
         self.attributes = dict(attributes)
         self.secret = secret
@@ -105,21 +136,32 @@ class _Item:
         return self.secret
 
     def delete(self) -> None:
-        """Remove the item from the keyring."""
-        self._keyring.items.remove(self)
+        """Remove the item from its collection."""
+        self._store.remove(self)
 
 
 class _Collection:
-    """The default collection, as ``secretstorage.Collection`` shows it."""
+    """A collection, as ``secretstorage.Collection`` shows it.
+
+    Reached through the alias's path, it is whichever collection the alias points at at each
+    call, as the real service resolves it.
+    """
 
     def __init__(self, keyring: _Keyring, collection_path: str = _DEFAULT_ALIAS) -> None:
         self._keyring = keyring
         self.collection_path = collection_path
 
+    def _items(self) -> list[_Item]:
+        if self.collection_path == _DEFAULT_ALIAS:
+            return self._keyring.items
+        return self._keyring.store(self.collection_path)
+
     def is_locked(self) -> bool:
         locked = self._keyring.locked
         if self._keyring.locks_after_check:
             self._keyring.locked = True
+        if self._keyring.alias_moves_after_check is not None:
+            self._keyring.collection_path = self._keyring.alias_moves_after_check
         return locked
 
     def unlock(self, timeout: float | None = None) -> bool:
@@ -133,7 +175,7 @@ class _Collection:
         return False
 
     def search_items(self, attributes: dict[str, str]) -> Iterator[_Item]:
-        for item in list(self._keyring.items):
+        for item in list(self._items()):
             if all(item.attributes.get(key) == value for key, value in attributes.items()):
                 yield item
 
@@ -150,8 +192,10 @@ class _Collection:
         if replace:
             for old in list(self.search_items(attributes)):
                 old.delete()
-        item = _Item(self._keyring, label, attributes, secret)
-        self._keyring.items.append(item)
+        store = self._items()
+        item = _Item(self._keyring, store, label, attributes, secret)
+        store.append(item)
+        self._keyring.writes += 1
         return item
 
 
@@ -163,7 +207,7 @@ class _Connection:
 
 
 def _fake_secretstorage(keyring: _Keyring) -> types.ModuleType:
-    """Build a ``secretstorage`` module whose default collection is ``keyring``."""
+    """Build a ``secretstorage`` module whose collections are ``keyring``'s."""
 
     def dbus_init() -> _Connection:
         if not keyring.available:
@@ -173,9 +217,15 @@ def _fake_secretstorage(keyring: _Keyring) -> types.ModuleType:
     def get_collection_by_alias(connection: _Connection, alias: str) -> _Collection:
         # Resolves the alias through ReadAlias, as the real one does.
         assert alias == "default"
-        if keyring.collection_path is None:
+        if not keyring.read_alias or keyring.collection_path is None:
             raise _NotFound("No collection with such alias.")
         return _Collection(keyring, keyring.collection_path)
+
+    def get_default_collection(connection: _Connection) -> _Collection:
+        # The alias's path, creating the default keyring when there is none, as the real one.
+        if keyring.collection_path is None:
+            keyring.collection_path = keyring.created_path
+        return _Collection(keyring)
 
     module = types.ModuleType("secretstorage")
     module.SecretStorageException = _SecretStorageError  # type: ignore[attr-defined]
@@ -183,7 +233,7 @@ def _fake_secretstorage(keyring: _Keyring) -> types.ModuleType:
     module.LockedException = _Locked  # type: ignore[attr-defined]
     module.ItemNotFoundException = _NotFound  # type: ignore[attr-defined]
     module.dbus_init = dbus_init  # type: ignore[attr-defined]
-    module.get_default_collection = lambda connection: _Collection(keyring)  # type: ignore[attr-defined]
+    module.get_default_collection = get_default_collection  # type: ignore[attr-defined]
     module.get_collection_by_alias = get_collection_by_alias  # type: ignore[attr-defined]
     return module
 
@@ -527,14 +577,92 @@ def test_a_keyring_with_no_file_is_used(keyring: _Keyring, tmp_path: Path) -> No
     assert len(keyring.secrets()) == 1
 
 
-def test_a_default_alias_that_cannot_be_resolved_is_used(keyring: _Keyring, tmp_path: Path) -> None:
+def test_a_default_keyring_created_on_first_use_is_checked(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # With no default keyring yet, the cache has one created, then checks that one.
+    keyring.collection_path = None
+    folders.keyring_file("default", _PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+    assert keyring.collection_path == _COLLECTIONS + "default"
+
+
+def test_a_default_keyring_created_on_first_use_is_used(keyring: _Keyring, tmp_path: Path) -> None:
     keyring.collection_path = None
 
     cache = build_cache("disk", tmp_path / "cache.bin")
     cache.add(_entry())
     cache.flush()
 
+    assert len(keyring.store(_COLLECTIONS + "default")) == 1
+
+
+def test_a_service_without_read_alias_is_used(keyring: _Keyring, tmp_path: Path) -> None:
+    # Without ReadAlias there is no collection path to find a file by: nothing to check.
+    keyring.read_alias = False
+
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+
     assert len(keyring.secrets()) == 1
+
+
+def test_the_collection_checked_is_the_one_written(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    # The alias can move between the check and the write, and the unlock prompt between them
+    # can wait two minutes. The write goes to the collection that was checked.
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+    folders.keyring_file("Default_keyring", _PLAIN_TEXT_KEYRING)
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    keyring.alias_moves_after_check = _COLLECTIONS + "Default_5fkeyring"
+
+    cache.flush()
+
+    assert len(keyring.store(_COLLECTIONS + "login")) == 1
+    assert keyring.store(_COLLECTIONS + "Default_5fkeyring") == []
+
+
+def test_a_default_changed_to_a_plain_text_keyring_is_refused_at_the_next_read(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+    path = tmp_path / "cache.bin"
+    mine = build_cache("disk", path)
+    _new_process(monkeypatch)
+    theirs = build_cache("disk", path)
+    theirs.add(_entry("theirs"))
+    theirs.flush()
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        _tokens(mine)
+
+
+def test_a_locked_plain_text_keyring_is_refused_without_the_unlock_prompt(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    keyring.locked = True
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
+
+    assert keyring.unlock_requests == 0
+
+
+def test_an_empty_keyring_file_is_refused(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    folders.keyring_file("login", b"")
+
+    with pytest.raises(CacheEncryptionUnavailable, match="unencrypted on disk"):
+        build_cache("disk", tmp_path / "cache.bin")
 
 
 def test_a_default_changed_to_a_plain_text_keyring_is_refused_at_the_next_use(
@@ -648,10 +776,13 @@ def test_a_collection_path_that_names_no_keyring_file_is_used(
 def test_a_keyring_file_that_cannot_be_read_is_refused(
     keyring: _Keyring, folders: _Folders, tmp_path: Path
 ) -> None:
-    (folders.data_home / "keyrings" / "login.keyring").mkdir(parents=True)
+    file = folders.data_home / "keyrings" / "login.keyring"
+    file.mkdir(parents=True)
 
-    with pytest.raises(CacheEncryptionUnavailable, match="Cannot tell whether"):
+    with pytest.raises(CacheEncryptionUnavailable, match="Cannot tell whether") as caught:
         build_cache("disk", tmp_path / "cache.bin")
+
+    assert str(caught.value).count(str(file)) == 1
 
 
 # ---------------------------------------------------------------------------- line breaks
