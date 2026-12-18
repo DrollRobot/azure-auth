@@ -165,7 +165,30 @@ does not name.
   the tenant lookup is skipped.
 - A personal customer account given without a tenant raises `ValueError`.
 
-## Known limit
+## Known limits
+
+### A personal account on a domain Microsoft does not mark as a consumer domain
+
+The user lookup sets `ConsumerDomain` for the domains Microsoft lists as consumer domains,
+also when an Entra tenant has verified the domain. Measured 2026-12-18:
+
+| Address | `NameSpaceType` | `DomainName` | `ConsumerDomain` |
+|---|---|---|---|
+| `nobody@yahoo.com` | Federated | live.com | true |
+| `nobody@icloud.com` | Managed | icloud.com | true |
+| `nobody@proton.me` | Managed | proton.me | true |
+| `nobody@fastmail.com` | Managed | fastmail.com | not set |
+| `nobody@<unregistered domain>` | Unknown | none | not set |
+| `nobody@example.com` | HTTP 400, empty body | | |
+
+A personal account at a domain that a company's tenant has verified, and that is not marked
+as a consumer domain (`fastmail.com`), is sent to that company's tenant. The sign-in then fails
+with Entra's error, because the account is not in that tenant. The package cannot tell this
+account from a work account before sign-in. The consumer gives the tenant, for example
+`Tenant("consumers", COMMERCIAL)`. A personal account at an unregistered domain gets
+`TenantNotFound`. The user accepted these limits.
+
+### What a personal account can do at the personal-account tenant
 
 The package does not check what a personal account can do at the personal-account tenant. The
 default client ids are apps for work accounts, and ARM and Exchange are likely to refuse its
