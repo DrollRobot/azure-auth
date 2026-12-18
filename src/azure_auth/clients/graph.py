@@ -71,6 +71,15 @@ def _scopes_in(token: str) -> frozenset[str] | None:
     return frozenset(str(claims["scp"]).split())
 
 
+class _GrantTakingEffect(ConsentRequired):
+    """The missing scopes were added to the grant, and no token carried them yet.
+
+    Another account cannot help: the account that made the grant gets them a minute or so
+    later. So on a context with ``username=`` this refusal does not send the client to the
+    customer account.
+    """
+
+
 class GraphClient(ResourceClient):
     """Authenticated requests to Microsoft Graph.
 
@@ -108,7 +117,7 @@ class GraphClient(ResourceClient):
             client_id: Client id for this client; see :class:`ResourceClient`.
             scopes: Delegated scopes for a user flow, such as ``["User.Read.All"]``. Before
                 asking for them, the client checks what the tenant has granted (see
-                :meth:`_token`): a context from
+                :meth:`_token_from`): a context from
                 :meth:`~azure_auth.AuthContext.get_tenant_context` that lacks some raises
                 :class:`ConsentRequired` naming them, without asking Entra for them.
             api_version: ``v1.0`` (default) or ``beta``.
@@ -125,7 +134,9 @@ class GraphClient(ResourceClient):
                 is tenant-wide: every user of the application in that tenant gets the scopes,
                 each still bounded by their own roles. Engages only where no consent screen
                 can appear: contexts that may not prompt, such as those from
-                :meth:`~azure_auth.AuthContext.get_tenant_context`. Off by default.
+                :meth:`~azure_auth.AuthContext.get_tenant_context`. On one with ``username=``,
+                the partner account makes the grant, and when it cannot, the customer account
+                signs in instead. Off by default.
             wait_for_grant: After the grant is changed, ask for the token every ten seconds
                 until Entra issues one carrying the new scopes, about a minute, or three
                 minutes pass. The change reaches only tokens Entra issues afterwards, and
@@ -209,6 +220,10 @@ class GraphClient(ResourceClient):
         prompts and asks for nothing more, so a caller looping over tenants can check them all
         before any work starts. Costs one request to Entra per call.
 
+        On a context with ``username=``, the account this client uses is asked; before its
+        first token, the partner account. Nobody signs in and no account is chosen: Entra's
+        refusal is raised, without trying the customer account.
+
         Returns:
             Short scope names, such as ``User.Read``, without the OpenID Connect ones. Empty
             when the application has no consent in the tenant at all.
@@ -220,15 +235,25 @@ class GraphClient(ResourceClient):
         """
         if self._auth.is_app_flow:
             raise ValueError("App flows hold application roles, not delegated scopes")
-        granted = await self._granted(fresh=True)
+        auth = self._auth._context_for(self)
+        choices = self._auth._choices
+        if choices is not None and auth is choices.partner and choices.quiet is not None:
+            auth = choices.quiet  # the partner view that never signs the partner in
+        granted = await self._granted(auth, fresh=True)
         if granted is None:
             raise AuthError("The .default token's scopes cannot be read: it is not a JWT")
         return granted
 
-    async def _granted(self, *, fresh: bool = False) -> frozenset[str] | None:
+    async def _granted(self, auth: AuthContext, *, fresh: bool = False) -> frozenset[str] | None:
         """Ask silently for ``.default`` and return the scopes its token carries.
 
+        On a partner view that may sign the partner in, a silent refusal is followed by one
+        ``.default`` request that may (:func:`~azure_auth.auth.fallback.through_partner`), so
+        a partner without a usable sign-in signs in at the partner tenant first.
+
         Args:
+            auth: The context to ask: this client's own, or on a context with ``username=``
+                one of its accounts.
             fresh: Ask Entra instead of taking a cached token, which carries what was granted
                 when it was issued.
 
@@ -237,13 +262,21 @@ class GraphClient(ResourceClient):
             granted the application nothing; ``None`` when the token cannot be read.
 
         Raises:
-            InteractionRequired: If the user has not signed in yet.
+            InteractionRequired: If the user has not signed in yet, or the partner's sign-in
+                did not help.
         """
         default = [f"{self._resource}/.default"]
         try:
-            held = await self._credential.acquire_token_silently(
-                default, client_id=self._client_id, force_refresh=fresh
-            )
+            try:
+                held = await auth.aio.acquire_token_silently(
+                    default, client_id=self._client_id, force_refresh=fresh
+                )
+            except InteractionRequired:
+                if not auth._partner_signs_in:
+                    raise
+                held = await auth.aio.acquire_token(
+                    default, client_id=self._client_id, force_refresh=fresh
+                )
         except ConsentRequired:
             # AADSTS65001 for .default itself: the application holds nothing there.
             return frozenset()
@@ -252,10 +285,28 @@ class GraphClient(ResourceClient):
             return None
         return frozenset(scope for scope in scopes if scope.lower() not in _OIDC_SCOPES)
 
-    async def _token(
-        self, *, claims: str | None = None, force_refresh: bool = False
+    def _falls_back(self, error: AuthError) -> bool:
+        """Tell whether the partner's error sends this client to the customer account.
+
+        Args:
+            error: What the partner sign-in raised, at this client's first token.
+
+        Returns:
+            ``True`` when Entra refused the partner, including this client's own refusal of
+            scopes the tenant has not granted. ``False`` once the partner has added them to
+            the grant and no token carried them yet: a later request through the partner
+            succeeds.
+        """
+        return not isinstance(error, _GrantTakingEffect) and super()._falls_back(error)
+
+    async def _token_from(
+        self, auth: AuthContext, *, claims: str | None = None, force_refresh: bool = False
     ) -> AccessTokenInfo:
-        """Acquire this client's token, checking first what the tenant has granted.
+        """Acquire this client's token through one context, checking first what is granted.
+
+        Everything below runs against ``auth``: this client's own context, or on a context
+        with ``username=`` the account tried or chosen. So the check and the grant go through
+        the account this client uses, and choose none.
 
         The check runs for user flows that name scopes, when no token for them is cached and
         no claims challenge or forced refresh is being answered. It asks silently for
@@ -272,9 +323,12 @@ class GraphClient(ResourceClient):
           with ``grant_when_possible`` and ``DelegatedPermissionGrant.ReadWrite.All`` among
           the granted scopes, the grant; otherwise :class:`ConsentRequired` at once, saying
           what is granted and missing.
-        - Not signed in yet: as without the check; a context that may prompt signs in.
+        - Not signed in yet: as without the check; a context that may prompt signs in, and a
+          partner view that may sign the partner in does so (:meth:`_granted`).
 
         Args:
+            auth: The context to get the token from: this client's own, or on a context with
+                ``username=`` one of its accounts.
             claims: Claims challenge to satisfy, as a JSON string.
             force_refresh: Skip cached access tokens.
 
@@ -289,34 +343,34 @@ class GraphClient(ResourceClient):
         """
         default = [f"{self._resource}/.default"]
         if (
-            self._auth.is_app_flow
+            auth.is_app_flow
             or self._scopes == default
             or claims
             or force_refresh
-            or self._auth._recent_token(self._scopes, self._client_id) is not None
+            or auth._recent_token(self._scopes, self._client_id) is not None
         ):
-            return await super()._token(claims=claims, force_refresh=force_refresh)
+            return await super()._token_from(auth, claims=claims, force_refresh=force_refresh)
         try:
-            granted = await self._granted()
+            granted = await self._granted(auth)
             missing = self._missing(granted)
             if missing:
                 # The cached token may predate a grant; only Entra's word is final.
-                granted = await self._granted(fresh=True)
+                granted = await self._granted(auth, fresh=True)
                 missing = self._missing(granted)
         except InteractionRequired:
-            if not self._auth._can_prompt:
+            if not auth._can_prompt:
                 raise
-            return await super()._token()
+            return await super()._token_from(auth)
         if granted is None:
-            return await super()._token()
+            return await super()._token_from(auth)
         held = {scope.lower() for scope in granted}
-        if not missing or self._auth._can_prompt:
-            return await super()._token()
+        if not missing or auth._can_prompt:
+            return await super()._token_from(auth)
         refusal = self._refusal(granted, missing)
         if not (self._grant_when_possible and GRANT_SCOPE.lower() in held):
             raise refusal
-        await self._grant(missing, refusal)
-        return await self._token_carrying(missing, refusal)
+        await self._grant(auth, missing, refusal)
+        return await self._token_carrying(auth, missing, refusal)
 
     def _missing(self, granted: frozenset[str] | None) -> list[str]:
         """Return the requested scopes that ``granted`` lacks, as short names.
@@ -377,10 +431,16 @@ class GraphClient(ResourceClient):
             missing=missing,
         )
 
-    async def _grant(self, missing: Sequence[str], refusal: ConsentRequired) -> None:
+    async def _grant(
+        self, auth: AuthContext, missing: Sequence[str], refusal: ConsentRequired
+    ) -> None:
         """Add the missing scopes to the application's tenant-wide grant.
 
+        The grant is read and changed through ``auth``, by a client of its own that has no
+        account to choose: on a context with ``username=``, these requests fix no account.
+
         Args:
+            auth: The context whose check found the scopes missing.
             missing: Short names of the scopes to add.
             refusal: Raised whenever the grant cannot be made, so the caller sees what it
                 would see with ``grant_when_possible`` off.
@@ -388,7 +448,7 @@ class GraphClient(ResourceClient):
         Raises:
             ConsentRequired: ``refusal``, when the grant cannot be read or changed.
         """
-        async with GraphClient(self._auth, client_id=self._client_id, **self._client_args) as graph:
+        async with GraphClient(auth, client_id=self._client_id, **self._client_args) as graph:
             try:
                 grant = await graph._tenant_grant()
                 if grant is None:
@@ -405,7 +465,7 @@ class GraphClient(ResourceClient):
             "Added %s to the tenant-wide grant of application %s in tenant %s",
             ", ".join(missing),
             self._client_id,
-            self._auth.tenant.id,
+            auth.tenant.id,
         )
 
     async def _tenant_grant(self) -> dict[str, Any] | None:
@@ -441,7 +501,7 @@ class GraphClient(ResourceClient):
         )
 
     async def _token_carrying(
-        self, added: Sequence[str], refusal: ConsentRequired
+        self, auth: AuthContext, added: Sequence[str], refusal: ConsentRequired
     ) -> AccessTokenInfo:
         """Request the token again until it carries the scopes just added, or time runs out.
 
@@ -453,6 +513,7 @@ class GraphClient(ResourceClient):
         request, and its refusal is raised.
 
         Args:
+            auth: The context that made the grant.
             added: Short names of the scopes just added to the grant.
             refusal: The refusal the grant answered, for what it says was granted and missing.
 
@@ -466,7 +527,7 @@ class GraphClient(ResourceClient):
         deadline = time.monotonic() + GRANT_SETTLE_SECONDS
         while True:
             try:
-                return await super()._token()
+                return await super()._token_from(auth)
             except ConsentRequired as still:
                 if self._wait_for_grant and time.monotonic() < deadline:
                     await asyncio.sleep(GRANT_POLL_SECONDS)
@@ -476,9 +537,9 @@ class GraphClient(ResourceClient):
                     if self._wait_for_grant
                     else "yet, and no wait was asked for (wait_for_grant=False)"
                 )
-                raise ConsentRequired(
+                raise _GrantTakingEffect(
                     f"{', '.join(added)} added to the grant of {self._client_id} in tenant "
-                    f"{self._auth.tenant.id}, but no token carried them {waited}: {still}",
+                    f"{auth.tenant.id}, but no token carried them {waited}: {still}",
                     tenant_id=refusal.tenant_id,
                     scopes=refusal.scopes,
                     granted=refusal.granted,

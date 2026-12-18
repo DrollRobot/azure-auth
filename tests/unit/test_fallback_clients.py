@@ -10,22 +10,25 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 
+import httpx2
 import pytest
 import requests
 
 from azure_auth import AuthContext
-from azure_auth.auth.errors import AuthError
+from azure_auth.auth.errors import AuthError, ConsentRequired
 from azure_auth.clients import ArmClient, ExchangeClient, GraphClient
 from azure_auth.clients.invoke_command import SYSTEM_MAILBOX
 from azure_auth.clouds import US_GOV
+from azure_auth.constants import GRAPH_APP_ID
 from azure_auth.errors import NetworkError
-from tests.fake_http import Recorder, ok
+from tests.fake_http import Recorder, fake_jwt, ok
 from tests.fakes import IDP, Call, FakeMsal, Result, error_result, tenant_guid, token_result
 from tests.fallback_fakes import (
     CUSTOMER_GUID,
     CUSTOMER_USER,
     PARTNER_USER,
     Routes,
+    Script,
     accounts_used,
     install,
     interactive_calls,
@@ -485,3 +488,279 @@ async def test_a_client_of_a_customer_in_another_cloud_never_tries_the_partner(
     assert fake_msal.calls[0].app.authority.startswith(US_GOV.authority_host.rstrip("/"))
     assert auth.username_for(arm) == CUSTOMER_USER
     assert "cloud" in str(auth.partner_error_for(arm))
+
+
+# ---------------------------------------------------------------------- Graph's scope check
+
+GRAPH_DEFAULT = "https://graph.microsoft.com/.default"
+GRANT_SCOPE = "DelegatedPermissionGrant.ReadWrite.All"
+
+
+def holding(*scopes: str) -> Result:
+    """Build a ``.default`` token result whose token names ``scopes`` in ``scp``.
+
+    Args:
+        scopes: Short scope names.
+
+    Returns:
+        The successful MSAL result.
+    """
+    return token_result(fake_jwt(scp=" ".join(scopes)))
+
+
+class CustomerGraph:
+    """Graph in the customer tenant: the lookups and the PATCH of the grant, and ``/me``.
+
+    Attributes:
+        patched: Whether the application's tenant-wide grant has been changed.
+        recorder: The transport recorder, for the clients' ``transport``.
+    """
+
+    def __init__(self, *, lookup_status: int = 200) -> None:
+        """Script the tenant.
+
+        Args:
+            lookup_status: Status of the service principal lookups; 403 refuses them.
+        """
+        self.patched = False
+        self._lookup_status = lookup_status
+        self.recorder = Recorder(self.handle)
+
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
+        """Answer a Graph request the way the tenant would.
+
+        Args:
+            request: The request.
+
+        Returns:
+            The response.
+        """
+        path = request.url.path
+        if path.endswith("/servicePrincipals"):
+            if self._lookup_status != 200:
+                denied = {"error": {"code": "Authorization_RequestDenied", "message": "no"}}
+                return ok(denied, status=self._lookup_status)
+            graphs_own = GRAPH_APP_ID in request.url.params["$filter"]
+            return ok({"value": [{"id": "graph-sp" if graphs_own else "app-sp"}]})
+        if path.endswith("/oauth2PermissionGrants") and request.method == "GET":
+            grant = {
+                "id": "grant-1",
+                "consentType": "AllPrincipals",
+                "resourceId": "graph-sp",
+                "scope": "User.Read",
+            }
+            return ok({"value": [grant]})
+        if path.endswith("/oauth2PermissionGrants/grant-1") and request.method == "PATCH":
+            self.patched = True
+            return ok(status=204)
+        if path.endswith("/me"):
+            return ok({"id": "me"})
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    @property
+    def patches(self) -> list[httpx2.Request]:
+        """The PATCH requests sent so far."""
+        return [request for request in self.recorder.requests if request.method == "PATCH"]
+
+
+def partner_graph(tenant: CustomerGraph, *held: str, honours_grant: bool = True) -> Script:
+    """Script the partner at the customer tenant for Graph.
+
+    Args:
+        tenant: The customer tenant's Graph, which says whether the grant was changed.
+        held: The scopes the application's ``.default`` token carries there.
+        honours_grant: Whether Entra issues ``User.Read.All`` once the grant was changed.
+            Without, it keeps refusing it (AADSTS65001), as just after a grant.
+
+    Returns:
+        The script for :attr:`Routes.partner_here`.
+    """
+
+    def silent(call: Call) -> Result:
+        """Answer ``.default`` with ``held``; ``User.Read.All`` once it is granted."""
+        if call.scopes == [GRAPH_DEFAULT]:
+            return holding(*held)
+        if tenant.patched and honours_grant:
+            return token_result("partner-token")
+        return refusal(65001)
+
+    return silent
+
+
+def graph_client(
+    tenant: CustomerGraph, auth: AuthContext, *, grant_when_possible: bool = False
+) -> GraphClient:
+    """Build a Graph client for ``User.Read.All`` on the customer context, without a wait.
+
+    Args:
+        tenant: The customer tenant's Graph.
+        auth: The customer context.
+        grant_when_possible: Whether the client adds missing scopes to the grant.
+
+    Returns:
+        The client. After a grant it requests the token once (``wait_for_grant=False``).
+    """
+    return GraphClient(
+        auth,
+        scopes=["User.Read.All"],
+        transport=tenant.recorder.transport,
+        grant_when_possible=grant_when_possible,
+        wait_for_grant=False,
+    )
+
+
+async def test_a_scope_the_customer_never_granted_falls_back_to_the_customer_account(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """Graph's own refusal of a missing scope counts as the partner's failure."""
+    tenant = CustomerGraph()
+    routes.partner_here = partner_graph(tenant, "User.Read")
+    graph = graph_client(tenant, auth)
+
+    await graph.get("/me")
+
+    assert auth.username_for(graph) == CUSTOMER_USER
+    partner_error = auth.partner_error_for(graph)
+    assert isinstance(partner_error, ConsentRequired)
+    assert partner_error.missing == ("User.Read.All",)
+    # The customer account signs in on the consent screen, as for Entra's own refusal.
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent")]
+    assert bearer_tokens(tenant.recorder) == ["signed-in"]
+
+
+async def test_the_grant_is_tried_through_the_partner_first(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """With grant_when_possible, the partner adds the scope, and the client keeps the partner."""
+    tenant = CustomerGraph()
+    routes.partner_here = partner_graph(tenant, "User.Read", GRANT_SCOPE)
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    await graph.get("/me")
+
+    assert len(tenant.patches) == 1
+    assert auth.username_for(graph) == PARTNER_USER
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert bearer_tokens(tenant.recorder)[-1] == "partner-token"
+
+
+async def test_a_grant_that_cannot_be_made_falls_back(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The grant cannot be read through the partner: the customer account signs in."""
+    tenant = CustomerGraph(lookup_status=403)
+    routes.partner_here = partner_graph(tenant, "User.Read", GRANT_SCOPE)
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    await graph.get("/me")
+
+    assert tenant.patches == []
+    assert auth.username_for(graph) == CUSTOMER_USER
+    partner_error = auth.partner_error_for(graph)
+    assert isinstance(partner_error, ConsentRequired)
+    assert partner_error.missing == ("User.Read.All",)
+    assert interactive_calls(fake_msal) == [(CUSTOMER_GUID, "consent")]
+
+
+async def test_a_grant_still_taking_effect_is_raised_without_a_fallback(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The grant was made and no token carries it yet: a later partner request will succeed."""
+    tenant = CustomerGraph()
+    routes.partner_here = partner_graph(tenant, "User.Read", GRANT_SCOPE, honours_grant=False)
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    with pytest.raises(ConsentRequired, match="wait_for_grant=False"):
+        await graph.get("/me")
+
+    assert len(tenant.patches) == 1
+    assert auth.username_for(graph) is None
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert interactive_calls(fake_msal) == []
+
+
+async def test_a_partner_without_a_sign_in_signs_in_before_the_grant(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The scope check finds no partner sign-in: the partner signs in at home, then grants."""
+    tenant = CustomerGraph()
+    signed_in: list[Call] = []
+
+    def sign_in(call: Call) -> Result:
+        """Sign the partner in at the partner tenant."""
+        signed_in.append(call)
+        return token_result("home-token")
+
+    granting = partner_graph(tenant, "User.Read", GRANT_SCOPE)
+    routes.sign_in = sign_in
+    routes.partner_here = lambda call: granting(call) if signed_in else None
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    await graph.get("/me")
+
+    assert interactive_calls(fake_msal) == [(PARTNER_GUID, None)]
+    assert len(tenant.patches) == 1
+    assert auth.username_for(graph) == PARTNER_USER
+
+
+async def test_the_grant_requests_choose_no_account(
+    auth: AuthContext, routes: Routes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The requests that read and change the grant go through the partner, choosing nothing."""
+    tenant = CustomerGraph()
+    routes.partner_here = partner_graph(tenant, "User.Read", GRANT_SCOPE)
+    choices = auth._choices
+    assert choices is not None
+    chosen: list[object] = []
+    choose = choices.choose
+
+    def recorded(key: object, context: AuthContext, error: AuthError | None) -> None:
+        """Note what is chosen for, and choose."""
+        chosen.append(key)
+        choose(key, context, error)
+
+    monkeypatch.setattr(choices, "choose", recorded)
+    graph = graph_client(tenant, auth, grant_when_possible=True)
+
+    await graph.get("/me")
+
+    assert chosen == [graph]
+    # Every request but the last read or changed the grant, with the partner's .default token.
+    partner_default = holding("User.Read", GRANT_SCOPE)["access_token"]
+    assert set(bearer_tokens(tenant.recorder)[:-1]) == {partner_default}
+
+
+async def test_granted_scopes_before_any_choice_asks_the_partner_silently(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """The silent check goes to the partner, and fixes no account for the client."""
+    routes.partner_here = lambda call: holding("User.Read", "openid")
+    graph = GraphClient(auth, scopes=["User.Read.All"])
+
+    assert await graph.granted_scopes() == frozenset({"User.Read"})
+
+    assert fake_msal.methods() == ["silent"]
+    assert fake_msal.calls[0].kwargs["force_refresh"] is True
+    assert accounts_used(fake_msal) == [PARTNER_USER]
+    assert auth.username_for(graph) is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [lambda call: None, lambda call: refusal(50020)],
+    ids=["no-sign-in", "refused"],
+)
+async def test_granted_scopes_raises_the_partners_refusal_without_a_fallback(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal, answer: Script
+) -> None:
+    """A silent check signs nobody in: neither the partner at home nor the customer account."""
+    routes.partner_here = answer
+    routes.partner_home = lambda call: token_result("home-token")
+    graph = GraphClient(auth, scopes=["User.Read.All"])
+
+    with pytest.raises(AuthError):
+        await graph.granted_scopes()
+
+    assert interactive_calls(fake_msal) == []
+    assert CUSTOMER_USER not in accounts_used(fake_msal)
+    assert auth.username_for(graph) is None

@@ -402,13 +402,24 @@ class ResourceClient:
                 try:
                     token = self._token_from(partner, claims=claims, force_refresh=force_refresh)
                 except AuthError as exc:
-                    if not refused_by_entra(exc):
+                    if not self._falls_back(exc):
                         raise
                     partner_error = exc
                 else:
                     choices.choose(self, partner, None)
                     return token
             return self._customer_token(partner_error, claims=claims, force_refresh=force_refresh)
+
+    def _falls_back(self, error: AuthError) -> bool:
+        """Tell whether the partner's error sends this client to the customer account.
+
+        Args:
+            error: What the partner sign-in raised, at this client's first token.
+
+        Returns:
+            ``True`` when Entra refused the partner (:func:`refused_by_entra`).
+        """
+        return refused_by_entra(error)
 
     def _token_from(
         self, auth: AuthContext, *, claims: str | None = None, force_refresh: bool = False
