@@ -37,6 +37,14 @@ Environment variables:
   or verified domain, separated by commas. Naming any runs the per-customer GDAP tests
   (Graph, Exchange, IPPS, ARM) against each, and they only read: every cmdlet goes through
   :class:`ReadOnlyCmdlets`.
+* ``AZURE_AUTH_TEST_GDAP_FALLBACK_TENANT`` and ``AZURE_AUTH_TEST_GDAP_FALLBACK_USERNAME``: a
+  customer tenant that the user's GDAP sign-in cannot reach, by id or verified domain, and an
+  account in it. Naming both runs the fallback tests (``test_gdap_fallback.py``): Entra
+  refuses the partner there, and the account signs in through the browser instead. The
+  account must already have signed in to Microsoft Graph Command Line Tools and Exchange
+  Online PowerShell in that tenant, so that no consent screen comes up, and may read the
+  organization in Graph and run ``Get-OrganizationConfig``. The tests only read, every cmdlet
+  through :class:`ReadOnlyCmdlets`.
 * ``AZURE_AUTH_TEST_EXCHANGE=1`` / ``AZURE_AUTH_TEST_IPPS=1``: the user may run Exchange /
   Security & Compliance cmdlets.
 * ``AZURE_AUTH_TEST_BROKER=1``: the user is signed in to the Windows broker on this device.
@@ -211,6 +219,9 @@ GDAP_TENANTS = [
     if tenant.strip()
 ]
 GDAP_TENANT = GDAP_TENANTS[0] if GDAP_TENANTS else ""
+# A customer tenant GDAP cannot reach, and the customer account the fallback tests sign in with.
+GDAP_FALLBACK_TENANT = os.environ.get("AZURE_AUTH_TEST_GDAP_FALLBACK_TENANT", "").strip()
+GDAP_FALLBACK_USERNAME = os.environ.get("AZURE_AUTH_TEST_GDAP_FALLBACK_USERNAME", "").strip()
 BROWSER: list[str] = json.loads(os.environ.get("AZURE_AUTH_TEST_BROWSER") or "[]")
 # The ``browser`` every user-flow context that can prompt is given: the chosen browser, or None
 # for the system default.
@@ -265,6 +276,10 @@ needs_keyvault = pytest.mark.skipif(
 needs_gdap_tenant = pytest.mark.skipif(
     not (GDAP and GDAP_TENANT),
     reason="set AZURE_AUTH_TEST_GDAP=1 and AZURE_AUTH_TEST_GDAP_TENANT_IDS",
+)
+needs_gdap_fallback = pytest.mark.skipif(
+    not (GDAP_FALLBACK_TENANT and GDAP_FALLBACK_USERNAME),
+    reason="set AZURE_AUTH_TEST_GDAP_FALLBACK_TENANT and AZURE_AUTH_TEST_GDAP_FALLBACK_USERNAME",
 )
 needs_browser = pytest.mark.skipif(not BROWSER, reason="set AZURE_AUTH_TEST_BROWSER")
 

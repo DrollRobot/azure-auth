@@ -8,6 +8,9 @@ Vault secret values and secret cmdlet parameters.
 MSAL and the Azure SDK send their requests through ``requests``; a session whose adapters
 answer like the services stands in for the network. The resource clients get an ``httpx2``
 mock transport, as in the unit tests.
+
+The GDAP fallback test fakes MSAL instead (:mod:`tests.fallback_fakes`): what it checks is
+this package's own logging around the fallback, which no real MSAL request adds to.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ from urllib3.response import HTTPResponse
 
 from azure_auth import (
     AuthContext,
+    AuthError,
     ExchangeClient,
     GraphClient,
     GraphError,
@@ -44,6 +48,15 @@ from azure_auth.constants import GRAPH_CLI_CLIENT_ID
 from azure_auth.sync.keyvault import KeyVaultClient as BlockingKeyVaultClient
 from tests.certs import make_certificate
 from tests.fake_http import Recorder, fake_jwt, ok
+from tests.fakes import Call, FakeMsal, Result, error_result, token_result
+from tests.fallback_fakes import (
+    CUSTOMER_GUID,
+    CUSTOMER_USER,
+    PARTNER_USER,
+    Routes,
+    install,
+    refusal,
+)
 from tests.logs import all_logs_at_debug, assert_no_secrets, find_secrets
 
 pytestmark = [pytest.mark.integration, pytest.mark.acceptance, pytest.mark.anyio]
@@ -559,3 +572,81 @@ async def test_a_secret_cmdlet_parameter_is_not_logged(
                 logging.getLogger("application").exception("Exchange refused the cmdlet")
     assert CMDLET_PASSWORD in recorder.requests[0].content.decode()
     assert_no_secrets(records, {"cmdlet password": [CMDLET_PASSWORD], **app_secrets(entra)})
+
+
+# ---------------------------------------------------------------------------- GDAP fallback
+
+
+def fallback_tokens() -> dict[str, str]:
+    """Make a distinctive access and refresh token for each account in a fallback.
+
+    Returns:
+        The tokens, by what they are.
+    """
+    return {
+        f"{who} {kind}": f"{who.replace(' ', '-')}-{kind.replace(' ', '-')}-{uuid.uuid4().hex}"
+        for who in ("partner home", "customer")
+        for kind in ("access token", "refresh token")
+    }
+
+
+async def test_a_fallback_to_the_customer_account_logs_no_token(fake_msal: FakeMsal) -> None:
+    """The customer tenant refuses the partner, and the customer account signs in instead.
+
+    Graph's fallback succeeds. Exchange's customer sign-in fails too, and the caller logs that
+    error, which carries the partner's, with its traceback. The INFO line before each customer
+    window is logged; no token is.
+    """
+    tokens = fallback_tokens()
+
+    def sign_in(call: Call) -> Result:
+        """The customer's window: Graph's succeeds, Exchange's is declined."""
+        if "graph.microsoft.com" not in call.scopes[0]:
+            return error_result("access_denied", "AADSTS50126: The sign-in was declined.")
+        return token_result(
+            tokens["customer access token"], refresh_token=tokens["customer refresh token"]
+        )
+
+    install(
+        fake_msal,
+        Routes(
+            partner_here=lambda call: refusal(50020),
+            partner_home=lambda call: token_result(
+                tokens["partner home access token"],
+                refresh_token=tokens["partner home refresh token"],
+            ),
+            sign_in=sign_in,
+        ),
+    )
+    partner = AuthContext(Tenant(TENANT, COMMERCIAL), username=PARTNER_USER)
+    customer = partner.get_tenant_context(CUSTOMER_GUID, username=CUSTOMER_USER)
+    recorder = Recorder(lambda request: ok({"value": []}))
+    with all_logs_at_debug() as records:
+        async with GraphClient(customer, transport=recorder.transport) as graph:
+            await graph.get("/organization")
+        async with ExchangeClient(customer, transport=recorder.transport) as exchange:
+            try:
+                await exchange.run("Get-OrganizationConfig")
+            except AuthError:
+                logging.getLogger("application").exception("Both sign-ins failed")
+
+    sent_token = recorder.requests[0].headers["Authorization"]
+    assert sent_token == f"Bearer {tokens['customer access token']}"
+    fallback_lines = [
+        record.getMessage()
+        for record in records
+        if record.name == "azure_auth.auth.fallback" and record.levelno == logging.INFO
+    ]
+    assert len(fallback_lines) == 2  # one before each customer window
+    assert all(CUSTOMER_USER in line and "invalid_grant" in line for line in fallback_lines)
+    assert [record.name for record in records].count("application") == 1
+    assert_no_secrets(
+        records,
+        {
+            "access token": [tokens["partner home access token"], tokens["customer access token"]],
+            "refresh token": [
+                tokens["partner home refresh token"],
+                tokens["customer refresh token"],
+            ],
+        },
+    )
