@@ -1100,3 +1100,80 @@ def test_silent_login_all_on_a_context_that_may_prompt_is_refused(
         auth.login_all(ArmClient(auth), silent=True)
 
     assert fake_msal.calls == []
+
+
+def test_login_all_without_clients_is_refused(auth: AuthContext, fake_msal: FakeMsal) -> None:
+    """An empty call would fix the partner for every client without asking Entra anything."""
+    with pytest.raises(ValueError, match="at least one client"):
+        auth.login_all()
+
+    assert fake_msal.calls == []
+    assert auth.username_for("app") is None
+
+
+def test_a_choice_made_while_login_all_runs_is_not_overridden(
+    auth: AuthContext, routes: Routes
+) -> None:
+    """A request on the context chooses during the partner pass: the call raises, unchanged."""
+    raced: list[bool] = []
+
+    def partner_here(call: Call) -> Result:
+        """Make a request on the context itself during the first partner request, then answer."""
+        if not raced:
+            raced.append(True)
+            auth.acquire_token([ARM_SCOPE], client_id="other-app")
+        return token_result("partner-token")
+
+    routes.partner_here = partner_here
+    arm = ArmClient(auth)
+
+    with pytest.raises(ValueError, match="already"):
+        auth.login_all(arm)
+
+    assert auth.username_for("other-app") == PARTNER_USER
+    assert auth.username_for(arm) is None
+
+
+def test_the_partner_pass_stops_at_the_first_refusal(
+    auth: AuthContext, routes: Routes, fake_msal: FakeMsal
+) -> None:
+    """ARM is refused before Exchange's turn: Exchange gets no partner request at all."""
+    graph, arm, exchange = GraphClient(auth), ArmClient(auth), ExchangeClient(auth)
+    routes.partner_here = lambda call: (
+        refusal(50020) if call.scopes[0].startswith(arm.resource) else token_result("partner")
+    )
+    routes.partner_home = lambda call: token_result("home-token")
+    routes.customer = lambda call: token_result("customer-token")
+
+    auth.login_all(graph, arm, exchange)
+
+    partner_resources = {
+        call.scopes[0].rpartition("/")[0]
+        for call in fake_msal.calls
+        if call.kwargs.get("account", {}).get("username") == PARTNER_USER
+    }
+    assert exchange.resource not in partner_resources
+    assert {graph.resource, arm.resource} <= partner_resources
+    assert auth.username_for(exchange) == CUSTOMER_USER
+
+
+def test_login_all_logs_the_partner_error_before_the_consent_screen(
+    auth: AuthContext, routes: Routes, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The INFO line comes before the customer window that the missing consent opens."""
+    caplog.set_level(logging.INFO, logger="azure_auth.auth.fallback")
+    routes.partner_here = lambda call: refusal(65001)
+    routes.customer = lambda call: token_result("customer-token")
+    logged_at_window: list[bool] = []
+
+    def sign_in(call: Call) -> Result:
+        """Note whether the line was logged by the time the window opened."""
+        logged_at_window.append(CUSTOMER_USER in caplog.text)
+        return token_result("customer-token")
+
+    routes.sign_in = sign_in
+    auth.login_all(ArmClient(auth))
+
+    assert logged_at_window == [True]
+    assert len(caplog.records) == 1
+    assert "AADSTS65001" in caplog.records[0].getMessage()

@@ -1330,3 +1330,30 @@ def test_silent_login_all_on_an_app_flow_is_accepted(fake_msal: FakeMsal) -> Non
 
     assert "for_client" in fake_msal.methods()
     assert interactive_calls(fake_msal) == []
+
+
+@pytest.mark.parametrize("first", ["client id", "every client"])
+def test_choosing_for_every_client_after_another_choice_is_refused(
+    fake_msal: FakeMsal, first: str
+) -> None:
+    """A choice made while login_all() ran, or by a second call, is never overridden."""
+    auth = customer_context()
+    choices = auth._choices
+    assert choices is not None
+    assert choices.partner is not None
+    if first == "client id":
+        choices.choose("app", choices.partner, None)
+    else:
+        choices.choose_all(choices.partner, None)
+
+    with pytest.raises(ValueError, match="already chosen"):
+        choices.choose_all(choices.customer, None)
+
+    assert auth.username_for("app") == PARTNER_USER
+    assert auth.username_for("other") == (PARTNER_USER if first == "every client" else None)
+
+
+def test_login_all_without_clients_is_refused_on_any_context(fake_msal: FakeMsal) -> None:
+    """A plain context refuses an empty call too."""
+    with pytest.raises(ValueError, match="at least one client"):
+        partner_home().login_all()

@@ -52,6 +52,12 @@ _ANNOUNCED: contextvars.ContextVar[tuple[AuthError, bool] | None] = contextvars.
     "azure_auth_partner_error", default=None
 )
 
+# Why login_all() is refused once a client or request has an account chosen.
+ALREADY_CHOSEN = (
+    "login_all() must come before any request of this context: an account is already chosen "
+    "for a client or request, and the call could switch it"
+)
+
 # AADSTS codes for a Conditional Access policy that finds the partner's sign-in too old: the
 # multi-factor authentication (50078) or the sign-in itself (70043). Renewing a token keeps the
 # time of the first sign-in, so only asking for the password again helps.
@@ -430,10 +436,24 @@ class Choices:
             context: :attr:`partner` or :attr:`customer`.
             error: The partner error that sent every client to the customer account, or
                 ``None``.
+
+        Raises:
+            ValueError: :data:`ALREADY_CHOSEN`, if anything was chosen meanwhile: a client's
+                own first request, or another ``login_all()``, made while this one ran.
         """
         with self._lock:
+            if self._any_chosen():
+                raise ValueError(ALREADY_CHOSEN)
             self._for_all = (context, error)
             self._note_fallback(context, error)
+
+    def _any_chosen(self) -> bool:
+        """Say whether anything has a context chosen; the caller holds the lock.
+
+        Returns:
+            ``True`` once anything was chosen.
+        """
+        return bool(self._by_client_id or len(self._by_client) or self._for_all)
 
     def any_chosen(self) -> bool:
         """Say whether any client or client id has a context chosen.
@@ -442,7 +462,7 @@ class Choices:
             ``True`` once anything was chosen.
         """
         with self._lock:
-            return bool(self._by_client_id or len(self._by_client) or self._for_all)
+            return self._any_chosen()
 
     def straight_to_customer(self) -> AuthError | None:
         """Say whether a new client skips the partner sign-in, and why.
@@ -685,3 +705,31 @@ def after_partner_pass(
     if silent:
         raise partner_error
     return partner_error
+
+
+@contextlib.contextmanager
+def customer_pass(
+    choices: Choices, partner_error: AuthError, refused: object
+) -> Iterator[object | None]:
+    """Run ``login_all()``'s customer pass, and give every client the customer account after it.
+
+    The customer sign-ins in the block run as ones the partner's error led to
+    (:meth:`Choices.signing_in_customer`). When the block ends without an error, the customer
+    account serves every client and client id, with ``partner_error`` as their partner error.
+
+    Args:
+        choices: The choices of the customer context.
+        partner_error: What :func:`after_partner_pass` returned.
+        refused: The client the partner pass stopped at, or ``None`` when it did not run.
+
+    Yields:
+        The client that signs in on Entra's consent screen: ``refused`` when its partner
+        failure was :class:`ConsentRequired`, else ``None``.
+
+    Raises:
+        AuthError: The customer's error, carrying ``partner_error``. Nothing is chosen.
+        ValueError: :data:`ALREADY_CHOSEN`, if something was chosen while the call ran.
+    """
+    with choices.signing_in_customer(partner_error):
+        yield refused if isinstance(partner_error, ConsentRequired) else None
+    choices.choose_all(choices.customer, partner_error)

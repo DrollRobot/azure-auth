@@ -55,7 +55,6 @@ from azure_auth.auth.errors import (
     AccountSelectionRequired,
     AuthError,
     BrokerUnavailable,
-    ConsentRequired,
     InteractionRequired,
     broker_status,
     entra_error_codes,
@@ -1316,9 +1315,10 @@ class AuthContext:
 
         Raises:
             TypeError: If a client is an async one; use :meth:`AsyncAuthContext.login_all`.
-            ValueError: If a client is of another context; if this context has already chosen
-                an account for a client or request, which the call could switch; or with
-                ``silent`` on a context that may open a window.
+            ValueError: If no client is given; if a client is of another context; if this
+                context has already chosen an account for a client or request, also while the
+                call ran, which the call could switch; or with ``silent`` on a context that
+                may open a window.
             AuthError: If a sign-in failed. When both sign-ins failed, the customer's error,
                 carrying the partner's (:attr:`AuthError.partner_error`).
             NetworkError: If Entra ID could not be reached.
@@ -1347,11 +1347,9 @@ class AuthContext:
         partner_error = fallback.after_partner_pass(choices, partner_error, silent=silent)
         if partner_error is None:
             return
-        consent = isinstance(partner_error, ConsentRequired)
-        with choices.signing_in_customer(partner_error):
+        with fallback.customer_pass(choices, partner_error, refused) as consent_for:
             for client in clients:
-                client._login_through(choices.customer, consent=consent and client is refused)
-        choices.choose_all(choices.customer, partner_error)
+                client._login_through(choices.customer, consent=client is consent_for)
 
     def _check_login_all(
         self,
@@ -1369,9 +1367,11 @@ class AuthContext:
 
         Raises:
             TypeError: If a client is not a ``kind``.
-            ValueError: If a client is of another context, an account is already chosen, or
-                ``silent`` is given on a context that may open a window.
+            ValueError: If no client is given, a client is of another context, an account is
+                already chosen, or ``silent`` is given on a context that may open a window.
         """
+        if not clients:
+            raise ValueError("login_all() needs at least one client")
         for client in clients:
             if not isinstance(client, kind):
                 raise TypeError(
@@ -1386,10 +1386,7 @@ class AuthContext:
                     "pass only the clients of the context it is called on"
                 )
         if self._choices is not None and self._choices.any_chosen():
-            raise ValueError(
-                "login_all() must come before any request of this context: an account is "
-                "already chosen for a client or request, and the call could switch it"
-            )
+            raise ValueError(fallback.ALREADY_CHOSEN)
         if silent and self._choices is None and self._can_prompt and not self.is_app_flow:
             raise ValueError(
                 "login_all(silent=True) is for a context that opens no window itself, such as "
@@ -2500,9 +2497,9 @@ class AsyncAuthContext:
 
         Raises:
             TypeError: If a client is a blocking one; use :meth:`AuthContext.login_all`.
-            ValueError: If a client is of another context; if this context has already chosen
-                an account for a client or request; or with ``silent`` on a context that may
-                open a window.
+            ValueError: If no client is given; if a client is of another context; if this
+                context has already chosen an account for a client or request, also while the
+                call ran; or with ``silent`` on a context that may open a window.
             AuthError: If a sign-in failed.
             NetworkError: If Entra ID could not be reached.
         """
@@ -2530,11 +2527,9 @@ class AsyncAuthContext:
         partner_error = fallback.after_partner_pass(choices, partner_error, silent=silent)
         if partner_error is None:
             return
-        consent = isinstance(partner_error, ConsentRequired)
-        with choices.signing_in_customer(partner_error):
+        with fallback.customer_pass(choices, partner_error, refused) as consent_for:
             for client in clients:
-                await client._login_through(choices.customer, consent=consent and client is refused)
-        choices.choose_all(choices.customer, partner_error)
+                await client._login_through(choices.customer, consent=client is consent_for)
 
     async def flush_cache(self) -> None:
         """Write the disk cache's unwritten changes to its file.

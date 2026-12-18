@@ -19,7 +19,7 @@ import httpx2
 from azure.core.credentials import AccessTokenInfo
 
 from azure_auth.auth.context import AuthContext
-from azure_auth.auth.errors import AuthError, ConsentRequired, refused_by_entra, with_partner_error
+from azure_auth.auth.errors import AuthError, ConsentRequired, refused_by_entra
 from azure_auth.clients.errors import ResourceError
 from azure_auth.errors import network_error
 
@@ -465,19 +465,17 @@ class ResourceClient:
         choices = self._auth._choices
         assert choices is not None  # noqa: S101 (only called on a context with choices)
         auth = choices.customer
-        with choices.announce(error):
-            try:
-                consent = isinstance(error, ConsentRequired)
-                if consent:
-                    auth.login(client_id=self._client_id, scopes=self._scopes, consent=True)
-                # The consent screen's token is fresh, and Entra can refuse a refresh for a
-                # second or two after a consent: take that token, as the sign-in left it.
-                token = self._token_from(
-                    auth, claims=claims, force_refresh=force_refresh and not consent
-                )
-            except AuthError as exc:
-                with_partner_error(exc, error, tried=error is not choices.skipped)
-                raise
+        # The partner's error is set in the current context, where the customer context's
+        # sign-in hook reads it; the async view's worker threads get a copy (asyncio.to_thread).
+        with choices.signing_in_customer(error):
+            consent = isinstance(error, ConsentRequired)
+            if consent:
+                auth.login(client_id=self._client_id, scopes=self._scopes, consent=True)
+            # The consent screen's token is fresh, and Entra can refuse a refresh for a
+            # second or two after a consent: take that token, as the sign-in left it.
+            token = self._token_from(
+                auth, claims=claims, force_refresh=force_refresh and not consent
+            )
         choices.choose(self, auth, error)
         return token
 
