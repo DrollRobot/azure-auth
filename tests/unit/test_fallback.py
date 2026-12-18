@@ -36,6 +36,7 @@ from tests.fakes import (
     Call,
     FakeLookup,
     FakeMsal,
+    FakeUserLookup,
     Result,
     error_result,
     tenant_guid,
@@ -1436,3 +1437,59 @@ def test_login_all_without_clients_is_refused_on_any_context(fake_msal: FakeMsal
     """A plain context refuses an empty call too."""
     with pytest.raises(ValueError, match="at least one client"):
         partner_home().login_all()
+
+
+# ---------------------------------------------------------------- a customer account alone
+
+
+def test_a_customer_context_from_the_customer_account_alone(
+    fake_msal: FakeMsal, fake_lookup: FakeLookup
+) -> None:
+    """The customer tenant is found from the customer account's username."""
+    home = partner_home()
+
+    auth = home.get_tenant_context(username=CUSTOMER_USER)
+
+    assert fake_lookup.names[-1] == CUSTOMER
+    assert auth is customer_context(home)
+
+
+def test_the_customer_user_lookup_is_made_once_in_any_case(
+    fake_msal: FakeMsal, fake_user_lookup: FakeUserLookup
+) -> None:
+    home = partner_home()
+    first = home.get_tenant_context(username=CUSTOMER_USER)
+    second = home.get_tenant_context(username=CUSTOMER_USER.upper())
+    assert first is second
+    assert len(fake_user_lookup.calls) == 1
+
+
+def test_the_customer_user_lookup_asks_the_tenant_lookups_hosts(
+    fake_msal: FakeMsal, fake_user_lookup: FakeUserLookup
+) -> None:
+    """The same host choice as the customer tenant's lookup by domain name."""
+    home = AuthContext(TENANT, username=PARTNER_USER, lookup_clouds=["Commercial"])
+    home.get_tenant_context(username=CUSTOMER_USER)
+    assert fake_user_lookup.calls[-1] == (CUSTOMER_USER, COMMERCIAL, (COMMERCIAL,))
+    home.get_tenant_context(username="admin@contoso.us", cloud="USGov")
+    assert fake_user_lookup.calls[-1] == ("admin@contoso.us", US_GOV, (US_GOV,))
+
+
+def test_a_personal_customer_account_with_no_tenant_is_refused(
+    fake_msal: FakeMsal, fake_user_lookup: FakeUserLookup
+) -> None:
+    home = partner_home()
+    fake_user_lookup.consumer = True
+    with pytest.raises(ValueError, match="give the customer tenant"):
+        home.get_tenant_context(username="someone@gmail.com")
+
+
+def test_neither_tenant_nor_username_is_refused(fake_msal: FakeMsal) -> None:
+    with pytest.raises(ValueError, match="username="):
+        partner_home().get_tenant_context()
+
+
+def test_the_async_view_takes_the_customer_account_alone(fake_msal: FakeMsal) -> None:
+    home = partner_home()
+    view = home.aio.get_tenant_context(username=CUSTOMER_USER)
+    assert view.sync is customer_context(home)

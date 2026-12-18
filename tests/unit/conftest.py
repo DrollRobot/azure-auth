@@ -63,6 +63,7 @@ def fake_user_lookup(monkeypatch: pytest.MonkeyPatch) -> FakeUserLookup:
     """
     fake = FakeUserLookup()
     monkeypatch.setattr("azure_auth.auth.tenant.look_up_user_realm", fake)
+    monkeypatch.setattr("azure_auth.auth.context.look_up_user_realm", fake)
     return fake
 
 

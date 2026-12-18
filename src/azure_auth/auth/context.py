@@ -61,7 +61,13 @@ from azure_auth.auth.errors import (
     error_from_msal_result,
     with_entra_answer,
 )
-from azure_auth.auth.tenant import MULTI_TENANT_AUTHORITIES, Tenant, as_guid
+from azure_auth.auth.tenant import (
+    MULTI_TENANT_AUTHORITIES,
+    Tenant,
+    UserRealm,
+    as_guid,
+    look_up_user_realm,
+)
 from azure_auth.clouds import Cloud, get_cloud
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID
 from azure_auth.errors import network_error
@@ -646,6 +652,8 @@ class AuthContext:
         self._customer_contexts: dict[tuple[str, str], tuple[AuthContext, _CustomerSettings]] = {}
         # Tenants looked up by name, by lowercased name and the cloud asked (None: this one's).
         self._lookups: dict[tuple[str, Cloud | None], Tenant] = {}
+        # User lookups of customer accounts, by lowercased username and the cloud asked.
+        self._user_realms: dict[tuple[str, Cloud | None], UserRealm] = {}
         self._guard = threading.Lock()
         self._aio: AsyncAuthContext | None = None
         # On a home context: the interactive sign-ins that returned a token, per client id,
@@ -755,7 +763,7 @@ class AuthContext:
 
     def get_tenant_context(
         self,
-        tenant: str,
+        tenant: str | None = None,
         *,
         username: str | None = None,
         cloud: Cloud | str | None = None,
@@ -789,7 +797,10 @@ class AuthContext:
         is raised, with the partner's in :attr:`AuthError.partner_error`.
 
         Args:
-            tenant: Tenant id (GUID) or verified domain name of the other tenant.
+            tenant: Tenant id (GUID) or verified domain name of the other tenant. Optional
+                with ``username``: the tenant is then found from the username, by the user
+                lookup (:func:`~azure_auth.auth.tenant.look_up_user_realm`) and the tenant
+                lookup of the domain it gives, which ask the hosts a domain name's lookup asks.
             username: The user principal name of an account in that tenant to fall back to.
                 Repeated calls with the same tenant and username (in any case) return the
                 same object; another username gives another context. Contexts without
@@ -819,9 +830,11 @@ class AuthContext:
                 if ``username`` is given to an app flow or a managed identity; if ``cloud``,
                 ``before_browser_opens`` or ``retry_partner`` is given without ``username``;
                 or if the context for this tenant and username was made with another
-                ``cloud``, ``before_browser_opens`` or ``retry_partner``.
-            TenantNotFound, NetworkError, AuthError: From looking a domain name up, in this
-                cloud or in ``cloud``.
+                ``cloud``, ``before_browser_opens`` or ``retry_partner``; if neither
+                ``tenant`` nor ``username`` is given; or if ``tenant`` is left out and
+                ``username`` is a personal Microsoft account's, which GDAP cannot reach.
+            TenantNotFound, NetworkError, AuthError: From looking a domain name or a username
+                up, in this cloud or in ``cloud``.
         """
         customer_cloud = None if cloud is None else get_cloud(cloud)
         if username is None:
@@ -840,6 +853,19 @@ class AuthContext:
                 "sign-in; GDAP roles do not apply to an application's or a managed identity's "
                 "tokens"
             )
+        if tenant is None:
+            if username is None:
+                raise ValueError(
+                    "Give the customer tenant, a customer account (username=), or both"
+                )
+            realm = self._look_up_user(username, customer_cloud)
+            if realm.consumer:
+                raise ValueError(
+                    f"{username!r} is a personal Microsoft account: GDAP cannot reach the "
+                    "personal-account tenant, and the username does not name the tenant the "
+                    "account is a guest in; give the customer tenant"
+                )
+            tenant = realm.domain
         guid = as_guid(tenant)
         if self._own_tenant_only():
             if guid is not None and guid == self._tenant.id:
@@ -897,6 +923,33 @@ class AuthContext:
             else:
                 found = Tenant.lookup(name, cloud, clouds=(cloud,))
             self._lookups[key] = found
+        return found
+
+    def _look_up_user(self, username: str, cloud: Cloud | None) -> UserRealm:
+        """Run the user lookup of a customer account, once for each username and cloud.
+
+        The sign-in hosts asked are those :meth:`_look_up` asks for the same ``cloud``.
+
+        Args:
+            username: The customer account's username.
+            cloud: The cloud to look in, or ``None`` for this context's, with its lookup clouds.
+
+        Returns:
+            What the user lookup says about the username's domain.
+
+        Raises:
+            ValueError, TenantNotFound, NetworkError, AuthError: From the user lookup.
+        """
+        key = (username.lower(), cloud)
+        found = self._user_realms.get(key)
+        if found is None:
+            if cloud is None:
+                found = look_up_user_realm(
+                    username, self._tenant.cloud, clouds=self._given.lookup_clouds
+                )
+            else:
+                found = look_up_user_realm(username, cloud, clouds=(cloud,))
+            self._user_realms[key] = found
         return found
 
     def _customer_context(
@@ -2314,7 +2367,7 @@ class AsyncAuthContext:
 
     def get_tenant_context(
         self,
-        tenant: str,
+        tenant: str | None = None,
         *,
         username: str | None = None,
         cloud: Cloud | str | None = None,
@@ -2324,7 +2377,8 @@ class AsyncAuthContext:
         """Return the asynchronous view of :meth:`AuthContext.get_tenant_context`.
 
         Args:
-            tenant: Tenant id (GUID) or verified domain name of the other tenant.
+            tenant: Tenant id (GUID) or verified domain name of the other tenant; optional
+                with ``username``. See :meth:`AuthContext.get_tenant_context`.
             username: An account in that tenant to fall back to; see
                 :meth:`AuthContext.get_tenant_context`.
             cloud: With ``username``: the customer tenant's cloud.
