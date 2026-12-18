@@ -156,9 +156,9 @@ def through_partner(
     - AADSTS 50078 or 70043, a sign-in the customer finds too old: the partner signs in again
       and enters the password, and the request is tried once more.
     - Any other refusal: the partner tenant is asked for a new token. If it refuses too, the
-      partner's saved sign-in no longer works, the partner signs in again, and the request is
-      tried once more. If it issues the token, the customer tenant refused, and its refusal is
-      raised.
+      partner's saved sign-in no longer works: the partner signs in again and enters the
+      password, and the request is tried once more. If it issues the token, the customer
+      tenant refused, and its refusal is raised.
 
     A partner sign-in newer than the one the request started with is used without a window
     (:meth:`AuthContext._sign_in_partner`). A quiet view (``_partner_signs_in`` false) never
@@ -199,10 +199,10 @@ def through_partner(
         raise _with_sentence(refused, f"The partner's saved sign-in no longer works: {reason}.")
     if refused.error is None:  # MSAL found nothing: no sign-in for this client id
         reauthenticate = False
-    elif refused.error_codes & _TOO_OLD_CODES:
+    elif refused.error_codes & _TOO_OLD_CODES or _home_refusal(view, resource, client_id):
+        # Too old, or the saved sign-in no longer works. A plain sign-in could be answered by
+        # an access token still cached at home, with no window; asking for the password cannot.
         reauthenticate = True
-    elif _home_refusal(view, resource, client_id) is not None:
-        reauthenticate = False
     else:
         raise refused
     _sign_in_partner(view, refused, resource, client_id, reauthenticate=reauthenticate, seen=seen)

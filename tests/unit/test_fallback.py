@@ -440,19 +440,36 @@ def test_a_newer_sign_in_by_another_request_is_used_without_a_window(
 def test_a_saved_sign_in_that_stopped_working_signs_the_partner_in_again(
     fake_msal: FakeMsal, routes: Routes
 ) -> None:
-    """Refused at the partner tenant too (AADSTS700082): the partner signs in again."""
+    """Refused at the partner tenant too (AADSTS700082): the partner enters the password again."""
     routes.partner_here = lambda call: (
         token_result("partner-token") if signed_in(call) else refusal(700082)
     )
     routes.partner_home = lambda call: refusal(700082)
     view = partner_view()
     assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
-    assert interactive_calls(fake_msal) == [(TENANT_GUID, None)]
-    # The check at home, then login()'s own silent try, then the window.
-    assert fake_msal.methods() == ["silent", "silent", "silent", "interactive", "silent"]
+    assert interactive_calls(fake_msal) == [(TENANT_GUID, "login")]
+    # The check at home, then the window.
+    assert fake_msal.methods() == ["silent", "silent", "interactive", "silent"]
     check = fake_msal.calls[1]
     assert (check.scopes, check.kwargs["force_refresh"]) == ([ARM_SCOPE], True)
     assert check.app.authority.endswith(TENANT_GUID)
+
+
+def test_a_token_still_cached_at_home_does_not_stand_in_for_the_new_sign_in(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """The password changed (AADSTS50173) within a cached token's life: a window still opens."""
+    routes.partner_here = lambda call: (
+        token_result("partner-token") if signed_in(call) else refusal(50173)
+    )
+    # The cache still holds a valid token at home; only a new one from Entra is refused.
+    routes.partner_home = lambda call: (
+        refusal(50173) if call.kwargs["force_refresh"] else token_result("cached-home-token")
+    )
+    view = partner_view()
+    assert view.acquire_token([ARM_SCOPE], client_id="app").token == "partner-token"
+    assert interactive_calls(fake_msal) == [(TENANT_GUID, "login")]
+    assert fake_msal.methods() == ["silent", "silent", "interactive", "silent"]
 
 
 def test_a_refusal_the_partner_tenant_does_not_share_is_raised_without_a_window(
