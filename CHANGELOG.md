@@ -10,8 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `cache="disk"` and `delete_cache()` work on Linux, keeping the tokens in the desktop's
-  keyring, and refuse a default keyring that stores secrets unencrypted. Install the
-  `disk-cache` extra (`azure-auth[disk-cache]`) to use them.
+  keyring. Install the `disk-cache` extra (`azure-auth[disk-cache]`) to use them.
 - `AuthContext(keyring_unlock_prompt=False)` raises the new `KeyringLocked` instead of showing
   the keyring's unlock prompt (Linux).
 - `scripts/tpm_entra_certificate.py` creates and manages app sign-in certificates on Linux,
@@ -31,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits 30 seconds.
   A name that is a tenant in China and in another cloud now finds the other cloud's tenant
   instead of raising `AmbiguousTenant`.
+
+### Security
+
+- On Linux, `cache="disk"` refuses a default keyring that has no password, which stores
+  secrets unencrypted on disk. Earlier versions could keep the tokens in such a keyring, in
+  plain text.
 
 ## [0.14.0] - 2026-11-27 - Disk cache reminder and delete_cache()
 
