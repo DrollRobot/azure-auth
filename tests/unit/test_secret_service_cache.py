@@ -910,6 +910,53 @@ def test_deleting_leaves_the_keyring_items_of_other_cache_files(
     assert "kept" in keyring.secrets()[0]
 
 
+def test_deleting_writes_nothing_to_the_keyring(keyring: _Keyring, tmp_path: Path) -> None:
+    path = tmp_path / "cache.bin"
+    cache = build_cache("disk", path)
+    cache.add(_entry())
+    cache.flush()
+
+    cache.delete()
+
+    assert keyring.writes == 1
+    assert keyring.items == []
+
+
+def test_delete_cache_works_on_a_plain_text_default_keyring(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Deleting takes the tokens out of a keyring that stores them unencrypted: never refused.
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+    path = tmp_path / "cache.bin"
+    cache = build_cache("disk", path)
+    cache.add(_entry())
+    cache.flush()
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+    _new_process(monkeypatch)
+
+    delete_cache(path)
+
+    assert keyring.items == []
+    assert keyring.writes == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_open_cache_is_deleted_from_a_plain_text_default_keyring(
+    keyring: _Keyring, folders: _Folders, tmp_path: Path
+) -> None:
+    folders.keyring_file("login", _ENCRYPTED_KEYRING)
+    cache = build_cache("disk", tmp_path / "cache.bin")
+    cache.add(_entry())
+    cache.flush()
+    folders.keyring_file("login", _PLAIN_TEXT_KEYRING)
+
+    cache.delete()
+
+    assert keyring.items == []
+    assert keyring.writes == 1
+    assert _tokens(cache) == []
+
+
 # ---------------------------------------------------------------------------- AuthContext
 
 

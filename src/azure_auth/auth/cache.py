@@ -136,7 +136,8 @@ class _SecretServicePersistence:
     uses that same collection, so the alias moving during the call, or during the unlock
     prompt, cannot send the tokens to a keyring that was not checked. A collection in plain
     text is refused (:func:`_plain_text_keyring_file`). Each call checks again: the default
-    can be changed while the process runs.
+    can be changed while the process runs. Deleting is never refused: it only takes tokens
+    out (:meth:`delete_secret`).
 
     The check is best effort, and fails open. A keyring with no file of GNOME Keyring's, such
     as one of KWallet or KeePassXC, or GNOME Keyring's in-memory ``session`` collection, is
@@ -160,12 +161,15 @@ class _SecretServicePersistence:
             False raises :class:`KeyringLocked` at once.
     """
 
-    def __init__(self, location: str, unlock_prompt: bool) -> None:
+    def __init__(self, location: str, unlock_prompt: bool, refuse_plain_text: bool = True) -> None:
         """Find the keyring, unlocking it if it is locked.
 
         Args:
             location: The cache file's full path.
             unlock_prompt: What to do when the keyring is locked (:attr:`unlock_prompt`).
+            refuse_plain_text: Refuse a plain-text default keyring when opening. False to
+                open it for deleting, which a plain-text keyring does not stop. Every later
+                read and write checks again either way.
 
         Raises:
             CacheEncryptionUnavailable: If ``secretstorage`` is not installed, no Secret
@@ -180,17 +184,17 @@ class _SecretServicePersistence:
         # Whether the last check of the default keyring passed (is_encrypted).
         self._encrypted = False
         # Fail here, when the cache is opened, rather than at the first token.
-        with self._collection():
+        with self._collection(refuse_plain_text):
             pass
 
     @property
     def is_encrypted(self) -> bool:
         """Whether the last check of the default keyring passed.
 
-        False before any check, and after a check that did not pass: one that found the
-        keyring in plain text, or one stopped by an error from the Secret Service or from
-        reading the keyring's file. True after a check that passed, within the limits of a
-        best-effort check (see the class).
+        False before any check, as when the cache was opened only to be deleted, and after a
+        check that did not pass: one that found the keyring in plain text, or one stopped by
+        an error from the Secret Service or from reading the keyring's file. True after a
+        check that passed, within the limits of a best-effort check (see the class).
         """
         return self._encrypted
 
@@ -244,17 +248,24 @@ class _SecretServicePersistence:
     def delete_secret(self) -> None:
         """Delete this file's item from the keyring, if it is there.
 
+        Not refused when the default keyring is in plain text: deleting only takes the tokens
+        out of it, and writes nothing.
+
         Raises:
             CacheEncryptionUnavailable: If the keyring cannot be reached.
             KeyringLocked: If the keyring is locked and stays locked.
         """
-        with self._collection() as collection:
+        with self._collection(refuse_plain_text=False) as collection:
             for item in list(collection.search_items(self._attributes)):
                 item.delete()
 
     @contextlib.contextmanager
-    def _collection(self) -> Iterator[Collection]:
+    def _collection(self, refuse_plain_text: bool = True) -> Iterator[Collection]:
         """Connect to the keyring's default collection, checked and unlocked, for one call.
+
+        Args:
+            refuse_plain_text: Refuse a default keyring kept in plain text. False only for
+                deleting.
 
         Yields:
             The default collection itself, usually the login keyring: the one checked, not
@@ -277,7 +288,8 @@ class _SecretServicePersistence:
             with contextlib.closing(secretstorage.dbus_init()) as connection:
                 collection = _resolve_default_collection(secretstorage, connection)
                 # Before the unlock prompt: a keyring that would be refused is not unlocked.
-                self._refuse_plain_text(collection.collection_path)
+                if refuse_plain_text:
+                    self._refuse_plain_text(collection.collection_path)
                 if collection.is_locked():
                     self._unlock(collection)
                 yield collection
@@ -638,12 +650,14 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
     def delete(self) -> None:
         """Delete the file and every token this object holds, written or not.
 
-        The file is first overwritten with an empty cache, so it holds no token even should
-        the delete then fail, then deleted with the temporary file a stopped write may have
-        left beside it. On Linux the keyring item goes too, before the file. The copy in
-        memory and the unwritten changes go too, so no later flush, the one at exit included,
-        writes the old tokens back. The object stays the cache of every context holding it:
-        tokens they get afterwards are written as usual.
+        On Windows the file is first overwritten with an empty cache, so it holds no token
+        even should the delete then fail. On Linux the file holds no token, and the keyring
+        item is deleted instead, before the file, with nothing written to the keyring: a
+        plain-text default keyring does not stop it. Then the file is deleted with the
+        temporary file a stopped write may have left beside it. The copy in memory and the
+        unwritten changes go too, so no later flush, the one at exit included, writes the old
+        tokens back. The object stays the cache of every context holding it: tokens they get
+        afterwards are written as usual.
 
         Takes msal's lock, then the file lock, in the order :meth:`flush` does, so the two
         cannot deadlock.
@@ -655,10 +669,10 @@ class DiskTokenCache(msal.SerializableTokenCache):  # type: ignore[misc]
         """
         with self._lock:
             with msal_extensions.CrossPlatLock(self._lock_location):
-                if os.path.exists(self.path):
-                    self._persistence.save(msal.SerializableTokenCache().serialize())
                 if isinstance(self._persistence, _SecretServicePersistence):
                     self._persistence.delete_secret()
+                elif os.path.exists(self.path):
+                    self._persistence.save(msal.SerializableTokenCache().serialize())
                 for leftover in (self.path, self.path + _TEMP_SUFFIX):
                     _delete(leftover)
             self.deserialize(None)
@@ -797,22 +811,60 @@ def build_cache(
     if kind == "memory":
         return msal.TokenCache()
 
-    # msal-extensions expands ~ in the file's path, so expand it here too: the reminder then
-    # opens the file's real folder, and every name for the file finds the same cache.
-    path = Path(cache_path).expanduser() if cache_path is not None else default_cache_path()
+    path = _disk_cache_path(cache_path)
+    cache = _shared_disk_cache(path, keyring_unlock_prompt)
+    if cache_reminder is not None:
+        _place_reminder(path, Path(cache_reminder))
+    return cache
+
+
+def _disk_cache_path(cache_path: str | Path | None) -> Path:
+    """Return the disk cache's file, with ``~`` expanded.
+
+    msal-extensions expands ``~`` in the file's path, so it is expanded here too: the reminder
+    then opens the file's real folder, and every name for the file finds the same cache.
+
+    Args:
+        cache_path: The file as given, or None for :func:`default_cache_path`.
+
+    Returns:
+        The file.
+    """
+    return Path(cache_path).expanduser() if cache_path is not None else default_cache_path()
+
+
+def _shared_disk_cache(
+    path: Path, keyring_unlock_prompt: bool, refuse_plain_text: bool = True
+) -> DiskTokenCache:
+    """Return this process's disk cache for a file, opening it if it is not open yet.
+
+    Args:
+        path: The cache file, with ``~`` expanded.
+        keyring_unlock_prompt: Linux only: what to do when the keyring is locked.
+        refuse_plain_text: Linux only: refuse a plain-text default keyring when opening.
+            False to open it for deleting.
+
+    Returns:
+        The cache every context naming the file shares.
+
+    Raises:
+        CacheEncryptionUnavailable: If the platform cannot encrypt the file.
+        KeyringLocked: On Linux, if the keyring is locked and stays locked.
+        ValueError: On Linux, if the cache is open with the other ``keyring_unlock_prompt``.
+    """
     key = os.path.normcase(path.resolve())
     with _disk_caches_guard:
         cache = _disk_caches.get(key)
         if cache is None:
-            cache = _disk_caches[key] = _open_disk_cache(path, keyring_unlock_prompt)
+            cache = _disk_caches[key] = _open_disk_cache(
+                path, keyring_unlock_prompt, refuse_plain_text
+            )
         elif cache.keyring_unlock_prompt not in (None, keyring_unlock_prompt):
             raise ValueError(
                 f"The token cache {path} is already open in this process with "
                 f"keyring_unlock_prompt={cache.keyring_unlock_prompt}. Contexts naming one "
                 "cache file share one cache, so they must give the same keyring_unlock_prompt."
             )
-    if cache_reminder is not None:
-        _place_reminder(path, Path(cache_reminder))
     return cache
 
 
@@ -824,9 +876,11 @@ def delete_cache(
     For when the sign-in it holds is no longer wanted, such as when testing ends. On Windows the
     file is overwritten with an empty cache first, so it holds no token even should the delete
     fail, then deleted, with the temporary file a stopped write may have left beside it. On
-    Linux the keyring item holding the tokens is emptied and deleted, then the file. Contexts in
-    this process sharing the cache lose its tokens too, so none writes them back; what they
-    sign in to afterwards is written as usual. No cache to delete is not an error.
+    Linux the keyring item holding the tokens is deleted, then the file. Nothing is written to
+    the keyring, and a default keyring that stores secrets unencrypted does not stop it, since
+    deleting takes the tokens out of it. Contexts in this process sharing the cache lose its
+    tokens too, so none writes them back; what they sign in to afterwards is written as usual.
+    No cache to delete is not an error.
 
     Two things it cannot reach. Another process with the cache open writes its tokens back
     at its next write: stop it first. And a context keeps the access tokens it holds in its
@@ -856,7 +910,8 @@ def delete_cache(
             "delete_cache() is only available on Windows and Linux. On macOS the tokens are "
             "kept in the Keychain, which it does not reach."
         )
-    build_cache("disk", cache_path, keyring_unlock_prompt=keyring_unlock_prompt).delete()
+    path = _disk_cache_path(cache_path)
+    _shared_disk_cache(path, keyring_unlock_prompt, refuse_plain_text=False).delete()
 
 
 def _reminder_file(target: Path) -> Path:
@@ -901,12 +956,15 @@ def _place_reminder(cache_path: Path, reminder: Path) -> Path:
     return link
 
 
-def _open_disk_cache(path: Path, keyring_unlock_prompt: bool) -> DiskTokenCache:
+def _open_disk_cache(
+    path: Path, keyring_unlock_prompt: bool, refuse_plain_text: bool = True
+) -> DiskTokenCache:
     """Open the encrypted disk cache at a file, creating its directory.
 
     Args:
         path: The cache file.
         keyring_unlock_prompt: Linux only: what to do when the keyring is locked.
+        refuse_plain_text: Linux only: refuse a plain-text default keyring when opening.
 
     Returns:
         The cache.
@@ -918,7 +976,9 @@ def _open_disk_cache(path: Path, keyring_unlock_prompt: bool) -> DiskTokenCache:
     path.parent.mkdir(parents=True, exist_ok=True)
     if _LINUX:
         # The full path, so every name for the file finds the same keyring item.
-        return DiskTokenCache(_SecretServicePersistence(str(path.resolve()), keyring_unlock_prompt))
+        return DiskTokenCache(
+            _SecretServicePersistence(str(path.resolve()), keyring_unlock_prompt, refuse_plain_text)
+        )
     try:
         persistence = msal_extensions.build_encrypted_persistence(str(path))
     except Exception as exc:

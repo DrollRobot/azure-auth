@@ -50,7 +50,8 @@ for example in Passwords and Keys (Seahorse), or make an encrypted keyring the d
 `cache="memory"`.
 
 The check is made when the context is created and each time the cache reads or writes the
-keyring, since the default keyring can change while the process runs.
+keyring, since the default keyring can change while the process runs. `delete_cache()` is never
+refused: deleting takes the tokens out of such a keyring, and writes nothing to it.
 
 The check is best effort. It looks for GNOME Keyring's file, and a keyring with no file is
 used as before. That is the case for:
