@@ -167,6 +167,9 @@ Further rules:
   requests do not fix the account for a client. Only a token for the client's own scopes fixes
   it. Steps 1 and 2 do not apply to them, also when the client already uses the partner
   account. They raise `InteractionRequired` instead of opening a window, as they do today.
+  Before an account is chosen for the client, a silent request uses the partner account. If
+  Entra refuses it, the request raises that error and does not try the customer account. A
+  fallback would usually need a sign-in window, which a silent request never opens.
 - **A newer partner sign-in.** Before step 2 asks for the partner password, the context checks
   whether the partner has signed in at the partner tenant, for that client id, since the
   sign-in that the refused token came from. Another customer context may have caused that
