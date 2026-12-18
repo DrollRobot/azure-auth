@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - On Linux, `cache="disk"` refuses a default keyring that has no password, which stores
   secrets unencrypted on disk. Earlier versions could keep the tokens in such a keyring, in
-  plain text.
+  plain text. Items written by 0.14.0 and earlier stay in the keyring: delete them by hand, for
+  example in Passwords and Keys.
 
 ## [0.14.0] - 2026-11-27 - Disk cache reminder and delete_cache()
 
