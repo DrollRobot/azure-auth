@@ -28,6 +28,11 @@ def fake_lookup() -> None:
     """The lookup is what is under test here, so it is left real."""
 
 
+@pytest.fixture(autouse=True)
+def fake_user_lookup() -> None:
+    """The user lookup is under test here too, so it is left real."""
+
+
 COMMERCIAL_ID = "11111111-0000-0000-0000-000000000001"
 GCC_ID = "11111111-0000-0000-0000-000000000002"
 GCC_HIGH_ID = "11111111-0000-0000-0000-000000000003"

@@ -426,7 +426,7 @@ def test_a_managed_identity_refuses_what_it_cannot_use(kwargs: dict[str, Any], m
 def test_cloud_is_only_for_a_managed_identity() -> None:
     with pytest.raises(ValueError, match="cloud= is only for managed_identity=True"):
         AuthContext(TENANT, cloud="Commercial", username="admin@contoso.com")
-    with pytest.raises(ValueError, match="tenant is required"):
+    with pytest.raises(ValueError, match="username is required"):
         AuthContext()
 
 

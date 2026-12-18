@@ -30,6 +30,7 @@ from azure_auth import (
     TenantNotFound,
 )
 from azure_auth.auth.credentials import CertStoreCredential
+from azure_auth.auth.tenant import PERSONAL_ACCOUNT_TENANT
 from azure_auth.clouds import COMMERCIAL, US_GOV, US_GOV_DOD
 from azure_auth.constants import AZURE_POWERSHELL_CLIENT_ID, GRAPH_CLI_CLIENT_ID
 from tests.fakes import (
@@ -37,6 +38,7 @@ from tests.fakes import (
     FakeLookup,
     FakeMsal,
     FakeReceiver,
+    FakeUserLookup,
     Result,
     error_result,
     tenant_guid,
@@ -1603,3 +1605,58 @@ def test_the_cache_reminder_is_refused_with_the_memory_cache(
 
     with pytest.raises(ValueError, match="cache_reminder needs cache='disk'"):
         user_context(cache="memory", cache_reminder=tmp_path / "desktop")
+
+
+# ---------------------------------------------------------------------------- no tenant given
+
+
+def test_a_user_sign_in_with_no_tenant_finds_it_from_the_username(
+    fake_user_lookup: FakeUserLookup, fake_lookup: FakeLookup
+) -> None:
+    auth = AuthContext(username="Admin@Contoso.com")
+
+    assert fake_user_lookup.calls == [("Admin@Contoso.com", None, None)]
+    assert fake_lookup.names == ["contoso.com"]
+    assert auth.tenant.domain == "contoso.com"
+
+
+def test_lookup_clouds_go_to_the_user_lookup_too(fake_user_lookup: FakeUserLookup) -> None:
+    AuthContext(username=USER, lookup_clouds=["USGov"])
+    assert fake_user_lookup.calls[0][2] == (US_GOV,)
+
+
+def test_a_personal_address_signs_in_at_the_personal_account_tenant(
+    fake_user_lookup: FakeUserLookup, fake_lookup: FakeLookup
+) -> None:
+    fake_user_lookup.consumer = True
+
+    auth = AuthContext(username="someone@gmail.com")
+
+    assert auth.tenant == Tenant(PERSONAL_ACCOUNT_TENANT, COMMERCIAL)
+    assert fake_lookup.calls == []
+
+
+def test_a_given_tenant_makes_no_user_lookup(fake_user_lookup: FakeUserLookup) -> None:
+    AuthContext(TENANT, username=USER)
+    AuthContext(Tenant(TENANT_GUID, COMMERCIAL), username=USER)
+    assert fake_user_lookup.calls == []
+
+
+def test_an_app_flow_with_no_tenant_is_refused(fake_user_lookup: FakeUserLookup) -> None:
+    with pytest.raises(ValueError, match="app flow needs tenant="):
+        AuthContext(client_id="app", client_secret="s3cret")
+    assert fake_user_lookup.calls == []
+
+
+def test_an_empty_tenant_is_refused(fake_user_lookup: FakeUserLookup) -> None:
+    with pytest.raises(ValueError, match="tenant"):
+        AuthContext("", username=USER)
+    assert fake_user_lookup.calls == []
+
+
+def test_a_user_lookup_error_comes_out_of_the_constructor(
+    fake_user_lookup: FakeUserLookup,
+) -> None:
+    fake_user_lookup.error = TenantNotFound("no tenant for that username", name=USER)
+    with pytest.raises(TenantNotFound, match="no tenant for that username"):
+        AuthContext(username=USER)

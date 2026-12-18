@@ -11,7 +11,7 @@ import requests
 
 from azure_auth import Tenant
 from azure_auth.auth import managed_identity as managed_identity_module
-from tests.fakes import FakeLookup
+from tests.fakes import FakeLookup, FakeUserLookup
 from tests.identity import (
     CONTAINER_APPS_ENDPOINT,
     HOST_VARIABLES,
@@ -51,6 +51,18 @@ def fake_lookup(monkeypatch: pytest.MonkeyPatch) -> FakeLookup:
     """
     fake = FakeLookup()
     monkeypatch.setattr(Tenant, "lookup", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_user_lookup(monkeypatch: pytest.MonkeyPatch) -> FakeUserLookup:
+    """Keep ``AuthContext`` from sending the user lookup on the network.
+
+    Every username's domain is the text after its ``@``, and no address is a personal account's
+    unless a test sets one.
+    """
+    fake = FakeUserLookup()
+    monkeypatch.setattr("azure_auth.auth.tenant.look_up_user_realm", fake)
     return fake
 
 

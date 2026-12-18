@@ -373,11 +373,12 @@ class AuthContext:
     Everything known about the tenant is in :attr:`tenant`, a :class:`Tenant`: its GUID, its
     cloud, a domain name and its OpenID Connect configuration. Given a GUID or domain name,
     the context looks the tenant up itself, so a tenant in any Microsoft cloud works without
-    saying which. Given a :class:`Tenant`, it uses it as it is. A managed identity can be
+    saying which. Given a :class:`Tenant`, it uses it as it is. A user flow given no tenant
+    finds it from the username (:meth:`Tenant.lookup_user`). A managed identity can be
     given its cloud instead, and learns its tenant from its first token.
 
     Example:
-        >>> auth = AuthContext("contoso.com", username="admin@contoso.com")  # doctest: +SKIP
+        >>> auth = AuthContext(username="admin@contoso.com")  # doctest: +SKIP
         >>> token = auth.get_token("https://management.azure.com/.default")  # doctest: +SKIP
     """
 
@@ -408,19 +409,24 @@ class AuthContext:
         before_browser_opens: Callable[[], object] | None = None,
         lookup_clouds: Iterable[Cloud | str] | None = None,
     ) -> None:
-        """Configure the context, looking the tenant up when it is given as a string.
+        """Configure the context, looking the tenant up when it is given as a string or not at all.
 
-        The lookup (:meth:`Tenant.lookup`) is one unauthenticated request to each public
+        The tenant lookup (:meth:`Tenant.lookup`) is one unauthenticated request to each public
         sign-in host, the commercial and US government ones unless ``lookup_clouds`` says
-        otherwise, made at the same time. Nothing else touches the network until the first
-        token is requested.
+        otherwise, made at the same time. A user flow given no tenant runs the user lookup
+        first (:meth:`Tenant.lookup_user`), to the same hosts: it gives the domain to look up.
+        Nothing else touches the network until the first token is requested.
 
         Args:
             tenant: Tenant id (GUID) or verified domain name, to look up; or a
                 :class:`Tenant`, used as it is. Build a :class:`Tenant` by hand, with the
-                GUID and the cloud, to skip the lookup; a wrong cloud then fails when used:
-                an app sign-in at once, a user's at the first request. Required, except for a
-                managed identity given ``cloud`` instead.
+                GUID and the cloud, to skip every lookup; a wrong cloud then fails when used:
+                an app sign-in at once, a user's at the first request. Optional for a user
+                flow: without it, the tenant is found from ``username``, which costs one more
+                request than a domain name. A personal Microsoft account's address
+                (``gmail.com``, ``outlook.com``) gives the personal-account tenant; give the
+                tenant for a personal account used in another tenant. Required for an app
+                flow, and for a managed identity unless ``cloud`` is given instead.
             cloud: For a managed identity only: the cloud, as a :class:`~azure_auth.Cloud`
                 or its name, in place of ``tenant``. No lookup is made; the tenant's GUID is
                 read from the first token. A managed identity has tokens for its own tenant
@@ -439,7 +445,8 @@ class AuthContext:
                 resource client. For a managed identity, the client id of a user-assigned
                 identity; leave it out for the system-assigned identity.
             username: User principal name. Required for user flows; selects the cached
-                account and pre-fills the sign-in page. Not allowed for app flows.
+                account, pre-fills the sign-in page, and gives the tenant when ``tenant`` is
+                left out. Not allowed for app flows.
             client_secret: Client secret for an app flow.
             certificate_thumbprint: SHA-1 thumbprint of a certificate in the Windows
                 certificate store (``My``). The private key may be non-exportable.
@@ -505,7 +512,9 @@ class AuthContext:
             ValueError: If the arguments do not describe exactly one flow, ``browser`` or
                 ``before_browser_opens`` is given for an app flow, ``browser`` names no
                 program, ``lookup_clouds`` is empty or names an unknown cloud, ``tenant``
-                is a multi-tenant authority such as ``organizations``, which has nothing to
+                is empty, or is left out for an app flow, or ``username`` is not a username
+                when the tenant is to be found from it, or ``tenant`` is a multi-tenant
+                authority such as ``organizations``, which has nothing to
                 look up: build its :class:`Tenant` by hand; or a managed identity is given
                 neither ``tenant`` nor ``cloud``, or both, or any sign-in argument, or
                 ``cloud`` is given for another flow, or ``managed_identity_client_id`` is not
@@ -517,12 +526,13 @@ class AuthContext:
             KeyringLocked: On Linux, with ``cache='disk'``, if the keyring is locked and stays
                 locked.
             CertificateUnavailable: If a PFX archive cannot be read.
-            TenantNotFound: If the lookup finds no such tenant.
+            TenantNotFound: If the lookup finds no such tenant, or no sign-in host knows the
+                username's domain.
             AmbiguousTenant: If the lookup finds a different tenant in each of two clouds;
                 look it up with :meth:`Tenant.lookup` and the cloud of the one you mean.
-            NetworkError: If the lookup finds no tenant and a sign-in host that might know it
+            NetworkError: If a lookup finds nothing and a sign-in host that might know it
                 could not be reached.
-            AuthError: If the lookup gets an answer it cannot use.
+            AuthError: If a lookup gets an answer it cannot use.
         """
         if managed_identity:
             if managed_identity_client_id is not None:
@@ -549,8 +559,8 @@ class AuthContext:
             raise ValueError(
                 "cloud= is only for managed_identity=True; a tenant's cloud is looked up"
             )
-        elif not tenant:
-            raise ValueError("tenant is required")
+        if tenant == "":
+            raise ValueError("tenant is empty; leave it out to find it from the username")
         if isinstance(tenant, str) and tenant.lower() in MULTI_TENANT_AUTHORITIES:
             raise ValueError(
                 f"{tenant!r} names no single tenant to look up; pass Tenant({tenant!r}, cloud)"
@@ -579,6 +589,10 @@ class AuthContext:
         elif credential is None and not username:
             raise ValueError("username is required for user flows")
         elif credential is not None:
+            if tenant is None:
+                raise ValueError(
+                    "An app flow needs tenant=: it has no username to find the tenant from"
+                )
             if username:
                 raise ValueError("username is not used for app flows")
             if broker:
@@ -611,6 +625,8 @@ class AuthContext:
             self._tenant = Tenant.lookup(tenant, clouds=self._given.lookup_clouds)
         elif self._given.cloud is not None:
             self._tenant = Tenant(None, self._given.cloud)
+        elif username:
+            self._tenant = Tenant.lookup_user(username, clouds=self._given.lookup_clouds)
         else:  # pragma: no cover (refused above; for the type checker)
             raise ValueError("tenant is required")
         self._init_state()
