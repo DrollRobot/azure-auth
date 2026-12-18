@@ -215,7 +215,7 @@ relationship, a missing role, missing consent) stays hidden.
 ### One account for every client
 
 ```python
-customer_auth.login_all(graph, exchange)            # sync clients
+customer_auth.login_all(graph, exchange)  # sync clients
 await customer_auth.aio.login_all(graph, exchange)  # async clients
 ```
 
