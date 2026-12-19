@@ -121,6 +121,7 @@ from azure_auth.sync import GraphClient as BlockingGraphClient
 from azure_auth.sync import ResourceClient as BlockingResourceClient
 from tests import alert_user, cache_aging, consent_reset
 from tests.certs import TestCertificate, make_certificate
+from tests.interactive_runs import print_past_capture
 
 # The GDAP test's scopes, on the home tenant and on each customer tenant.
 GDAP_SCOPES = ["DelegatedAdminRelationship.Read.All", "Organization.Read.All"]
@@ -763,18 +764,14 @@ def _call_person(*steps: str) -> None:
 
 
 def _print_steps(*steps: str) -> None:
-    """Print a walkthrough's steps.
-
-    Needs ``pytest -s``; without it pytest captures this and the person sees nothing.
+    """Print a walkthrough's steps to the terminal, past pytest's capture of the test's output.
 
     Args:
         *steps: The instructions, in order.
     """
     line = "=" * 78
-    print(f"\n{line}\n  DO THIS, IN ORDER:\n")
-    for number, step in enumerate(steps, 1):
-        print(f"    {number}. {step}")
-    print(f"\n{line}\n", flush=True)
+    numbered = "\n".join(f"    {number}. {step}" for number, step in enumerate(steps, 1))
+    print_past_capture(f"\n{line}\n  DO THIS, IN ORDER:\n\n{numbered}\n\n{line}\n")
 
 
 @contextlib.contextmanager

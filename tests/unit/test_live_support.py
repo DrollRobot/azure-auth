@@ -115,10 +115,12 @@ def alarms(monkeypatch: pytest.MonkeyPatch) -> list[None]:
 
 
 def test_a_forced_sign_in_prints_its_steps_at_once_and_sounds_the_alarm_later(
-    alarms: list[None], capsys: pytest.CaptureFixture[str]
+    alarms: list[None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    printed: list[str] = []
+    monkeypatch.setattr(support, "print_past_capture", printed.append)
     walkthrough("In the browser window, sign in with X.")
-    assert "1. In the browser window, sign in with X." in capsys.readouterr().out
+    assert "1. In the browser window, sign in with X." in "".join(printed)
     alarm = support._forced_alarm
     assert alarm is not None
     alarm.join(5)

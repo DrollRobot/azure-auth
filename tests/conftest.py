@@ -21,7 +21,24 @@ from pathlib import Path
 import pytest
 
 from azure_auth.auth import cache as cache_module
+from tests import interactive_runs
 from tests.fakes import FakeMsal
+
+# ---------------------------------------------------------------------------
+# Interactive tests: in series, with their prompts on screen
+# ---------------------------------------------------------------------------
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config: pytest.Config) -> None:
+    """Run in series when the run can include an interactive test (tests/interactive_runs.py)."""
+    interactive_runs.run_interactive_tests_in_series(config)
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:
+    """Say in the header when interactive tests made the run go in series."""
+    return interactive_runs.report_header(config)
+
 
 # ---------------------------------------------------------------------------
 # Destructive-test opt-in gates
