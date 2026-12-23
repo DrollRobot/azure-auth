@@ -78,7 +78,9 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
     The flags are the only way in: no environment variable or setting stands in for them, so
     every run that can change something outside this host asks for it on the command line.
+    It also refuses an interactive test whose marks tests/interactive_runs.py does not know.
     """
+    interactive_runs.check_interactive_marks(items)
     skip_local = pytest.mark.skip(
         reason="destructive_local: needs --run-destructive-local (disposable host only)"
     )
