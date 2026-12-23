@@ -80,6 +80,8 @@ _MARKER_BYTES = 64
 # GNOME Keyring's files, as its source keeps them. An encrypted keyring's file starts with this
 # header (pkcs11/secret-store/gkm-secret-binary.c). A keyring with no password is kept instead
 # as a plain-text GLib key file, starting "[keyring]", with every secret in it unencrypted.
+# scripts/tpm_entra_certificate.py has a copy of this check and of the functions it uses: the
+# script does not import the package, so a change to one belongs in the other.
 _ENCRYPTED_KEYRING_HEADER = b"GnomeKeyring\n\r\0\n"
 # A collection's object path is this, then its escaped name (daemon/dbus/gkd-secret-util.c).
 _COLLECTION_PATH_PREFIX = "/org/freedesktop/secrets/collection/"

@@ -46,6 +46,10 @@ class _NotAvailable(_SecretStorageException):
     pass
 
 
+class _ItemNotFound(_SecretStorageException):
+    pass
+
+
 class _Item:
     """One stored secret."""
 
@@ -73,17 +77,25 @@ class _Keyring:
 
     def __init__(self) -> None:
         self.items: list[_Item] = []
+        self.collection_path = "/org/freedesktop/secrets/collection/login"
         self.locked = False
         self.dismiss_prompt = False
+        self.ignore_prompt = False
         self.prompts = 0
+        self.unlock_timeouts: list[float | None] = []
         self.secret_reads = 0
         self.available = True
+        # Whether the "default" alias names a collection yet; False until one is created.
+        self.has_alias = True
 
     def is_locked(self) -> bool:
         return self.locked
 
-    def unlock(self) -> bool:
+    def unlock(self, timeout: float | None = None) -> bool:
         self.prompts += 1
+        self.unlock_timeouts.append(timeout)
+        if self.ignore_prompt:
+            raise TimeoutError
         if self.dismiss_prompt:
             return True
         self.locked = False
@@ -133,9 +145,21 @@ def _fake_secretstorage(keyring: _Keyring) -> ModuleType:
             raise _NotAvailable("no Secret Service on the session bus")
         return _Connection()
 
+    def get_collection_by_alias(connection: _Connection, alias: str) -> _Keyring:
+        assert alias == "default"
+        if not keyring.has_alias:
+            raise _ItemNotFound("no collection with the alias 'default'")
+        return keyring
+
+    def get_default_collection(connection: _Connection) -> _Keyring:
+        keyring.has_alias = True
+        return keyring
+
     module.dbus_init = dbus_init  # type: ignore[attr-defined]
-    module.get_default_collection = lambda connection: keyring  # type: ignore[attr-defined]
+    module.get_collection_by_alias = get_collection_by_alias  # type: ignore[attr-defined]
+    module.get_default_collection = get_default_collection  # type: ignore[attr-defined]
     module.SecretStorageException = _SecretStorageException  # type: ignore[attr-defined]
+    module.ItemNotFoundException = _ItemNotFound  # type: ignore[attr-defined]
     return module
 
 
@@ -525,6 +549,131 @@ def test_a_dismissed_unlock_prompt_is_an_error(
     assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
 
     assert "keyring is locked" in capsys.readouterr().err
+
+
+def test_the_unlock_prompt_waits_a_limited_time(helper: ModuleType, keyring: _Keyring) -> None:
+    keyring.locked = True
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 0
+
+    assert keyring.unlock_timeouts == [helper._UNLOCK_TIMEOUT_SECONDS]
+
+
+def test_an_unanswered_unlock_prompt_is_an_error(
+    helper: ModuleType, keyring: _Keyring, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keyring.locked = True
+    keyring.ignore_prompt = True
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    assert "was not answered within 120 seconds" in capsys.readouterr().err
+    assert keyring.items == []
+
+
+def _keyring_file(tmp_path: Path, name: str, content: bytes) -> Path:
+    """Write a GNOME keyring file where the script looks for it (XDG_DATA_HOME is tmp/data)."""
+    folder = tmp_path / "data" / "keyrings"
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / f"{name}.keyring"
+    file.write_bytes(content)
+    return file
+
+
+@pytest.mark.regression
+def test_a_plain_text_default_keyring_gets_no_private_key(
+    helper: ModuleType, keyring: _Keyring, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = _keyring_file(tmp_path, "login", b"[keyring]\ndisplay-name=Login\n")
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    err = capsys.readouterr().err
+    assert "stores secrets unencrypted on disk" in err
+    assert str(file) in err
+    assert "--provider tpm" in err
+    assert keyring.items == []
+    assert not (tmp_path / "work" / "my-app.cer").exists()
+
+
+def test_a_plain_text_keyring_is_found_by_its_escaped_name(
+    helper: ModuleType, keyring: _Keyring, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    keyring.collection_path = "/org/freedesktop/secrets/collection/Default_5fkeyring"
+    _keyring_file(tmp_path, "Default_keyring", b"")
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    assert "stores secrets unencrypted on disk" in capsys.readouterr().err
+    assert keyring.items == []
+
+
+def test_an_encrypted_default_keyring_gets_the_private_key(
+    helper: ModuleType, keyring: _Keyring, tmp_path: Path
+) -> None:
+    _keyring_file(tmp_path, "login", b"GnomeKeyring\n\r\0\n" + b"\x00" * 16)
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 0
+
+    assert len(keyring.items) == 1
+
+
+def test_a_keyring_with_no_gnome_file_gets_the_private_key(
+    helper: ModuleType, keyring: _Keyring
+) -> None:
+    # KWallet, KeePassXC: no GNOME Keyring file to check, so the check passes.
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 0
+
+    assert len(keyring.items) == 1
+
+
+def test_a_plain_text_keyring_can_still_be_listed_and_emptied(
+    helper: ModuleType, keyring: _Keyring, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software", "--json") == 0
+    thumbprint = printed(capsys)["Thumbprint"]
+    _keyring_file(tmp_path, "login", b"[keyring]\n")
+
+    assert run(helper, "list", "--json") == 0
+    assert [entry["Thumbprint"] for entry in printed(capsys)] == [thumbprint]
+    assert run(helper, "remove", "--thumbprint", thumbprint, "--yes") == 0
+    assert keyring.items == []
+
+
+def test_an_unreadable_keyring_file_is_an_error(
+    helper: ModuleType,
+    keyring: _Keyring,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    file = _keyring_file(tmp_path, "login", b"GnomeKeyring\n\r\0\n")
+    real_open = open
+
+    def refusing_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if Path(path) == file:
+            raise PermissionError(13, "Permission denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refusing_open)
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    assert "Cannot tell whether the default keyring stores secrets encrypted" in (
+        capsys.readouterr().err
+    )
+    assert keyring.items == []
+
+
+def test_a_default_keyring_made_on_first_use_is_resolved_and_used(
+    helper: ModuleType, keyring: _Keyring
+) -> None:
+    keyring.has_alias = False
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 0
+
+    assert keyring.has_alias
+    assert len(keyring.items) == 1
 
 
 # ------------------------------------------------------------------------- new, both

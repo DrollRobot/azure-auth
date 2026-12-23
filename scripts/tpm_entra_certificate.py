@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["cryptography>=42", "secretstorage>=3.3"]
+# dependencies = ["cryptography>=42", "secretstorage>=3.5"]
 # ///
 """Create, list, export and remove TPM-backed certificates for Entra ID app sign-in, on Linux.
 
@@ -29,9 +29,11 @@ Where the private key is kept, chosen with --provider:
   software  In the desktop keyring (the Secret Service: GNOME Keyring, KWallet), for a
             machine without a TPM. The key is encrypted with the login password, but it can
             be exported: while the keyring is unlocked, any program running as the user can
-            read it. It never touches the disk. The entry is service "entra-certificate",
-            username the thumbprint, and as the password a PFX holding the certificate and
-            its key, base64-encoded, with no password of its own.
+            read it. The entry is service "entra-certificate", username the thumbprint, and
+            as the password a PFX holding the certificate and its key, base64-encoded, with
+            no password of its own. The script refuses to create one when the default
+            keyring is a GNOME keyring with an empty password or none: GNOME Keyring keeps
+            such a keyring as a plain-text file, so the key would be on disk unencrypted.
 
 Where the certificates are kept, chosen with --location:
 
@@ -107,6 +109,7 @@ import json
 import os
 import re
 import shutil
+import string
 import subprocess
 import sys
 import uuid
@@ -132,6 +135,17 @@ KEYRING_SERVICE = "entra-certificate"
 _APPLICATION = "entra-certificate"
 _SUBJECT_ATTRIBUTE = "entra-certificate-subject"
 _NOT_AFTER_ATTRIBUTE = "entra-certificate-not-after"
+
+# How long the keyring's unlock prompt waits for the person.
+_UNLOCK_TIMEOUT_SECONDS = 120.0
+# GNOME Keyring's files, as its source keeps them. An encrypted keyring's file starts with this
+# header (pkcs11/secret-store/gkm-secret-binary.c). A keyring with no password is kept instead
+# as a plain-text GLib key file, starting "[keyring]", with every secret in it unencrypted.
+# The same check as the token cache's, in src/azure_auth/auth/cache.py: this script does not
+# import the package, so a change to one belongs in the other.
+_ENCRYPTED_KEYRING_HEADER = b"GnomeKeyring\n\r\0\n"
+# A collection's object path is this, then its escaped name (daemon/dbus/gkd-secret-util.c).
+_COLLECTION_PATH_PREFIX = "/org/freedesktop/secrets/collection/"
 
 # The TPM provider's folders, by location.
 _MACHINE_FOLDER = Path("/var/lib/tpm-entra-certificate")
@@ -622,7 +636,19 @@ class KeyringEntries:
 
         Returns:
             The certificate.
+
+        Raises:
+            HelperError: If the collection is a GNOME keyring kept in plain text on disk, or
+                its file cannot be read to tell.
         """
+        file = _plain_text_keyring_file(self._collection.collection_path)
+        if file is not None:
+            raise HelperError(
+                f"The default keyring stores secrets unencrypted on disk ({file}), so the "
+                "private key is not kept there. Give the keyring a password, for example in "
+                "Passwords and Keys (Seahorse), or make an encrypted keyring the default. Or "
+                "use --provider tpm."
+            )
         certificate, pfx = make_software_certificate(subject, key_length, valid_years)
         thumbprint = thumbprint_of(certificate)
         expires = certificate.not_valid_after_utc
@@ -669,22 +695,164 @@ class KeyringEntries:
 def open_keyring() -> Iterator[KeyringEntries]:
     """Open the default keyring collection, unlocking it first when it is locked.
 
+    The ``default`` alias is resolved once, to the collection itself, so the collection
+    checked for plain text (:meth:`KeyringEntries.create`) is the one written to.
+
     Yields:
         The software provider's certificates.
 
     Raises:
-        HelperError: If no Secret Service answers, or the keyring stays locked.
+        HelperError: If no Secret Service answers, or the keyring stays locked: the person
+            dismissed the unlock prompt or did not answer it within
+            ``_UNLOCK_TIMEOUT_SECONDS``.
     """
     try:
         with contextlib.closing(secretstorage.dbus_init()) as connection:
-            collection = secretstorage.get_default_collection(connection)
+            collection = _resolve_default_collection(connection)
             if collection.is_locked():
-                collection.unlock()
-                if collection.is_locked():
+                try:
+                    dismissed = collection.unlock(timeout=_UNLOCK_TIMEOUT_SECONDS)
+                except TimeoutError as exc:
+                    raise HelperError(
+                        "The keyring is locked, and its unlock prompt was not answered within "
+                        f"{_UNLOCK_TIMEOUT_SECONDS:g} seconds."
+                    ) from exc
+                if dismissed or collection.is_locked():
                     raise HelperError("The keyring is locked, and its unlock prompt was dismissed.")
             yield KeyringEntries(collection)
     except secretstorage.SecretStorageException as exc:
         raise HelperError(f"Cannot reach the keyring (the Secret Service): {exc}") from exc
+
+
+def _resolve_default_collection(connection: Any) -> Any:
+    """Return the default collection itself, not the alias that points at it.
+
+    ``secretstorage.get_default_collection`` returns the alias's path, which the service
+    resolves again at each call, so two calls on it can reach two keyrings. The alias is
+    resolved here once (``ReadAlias``), and every call goes to the collection found. With no
+    default keyring yet, ``get_default_collection`` creates one, and the alias is resolved
+    again. A service that cannot resolve it even then keeps the alias's collection, which
+    names no keyring file, so the plain-text check finds nothing to refuse.
+
+    A copy of the token cache's function in src/azure_auth/auth/cache.py.
+
+    Args:
+        connection: The open session bus connection.
+
+    Returns:
+        The default collection.
+
+    Raises:
+        secretstorage.SecretStorageException: If the Secret Service fails to answer.
+    """
+    try:
+        return secretstorage.get_collection_by_alias(connection, "default")
+    except secretstorage.ItemNotFoundException:
+        created = secretstorage.get_default_collection(connection)
+    try:
+        return secretstorage.get_collection_by_alias(connection, "default")
+    except secretstorage.ItemNotFoundException:
+        return created
+
+
+def _plain_text_keyring_file(collection_path: str) -> Path | None:
+    """Return a collection's file if GNOME Keyring keeps it in plain text.
+
+    The collection's object path ends in GNOME Keyring's escaped name for the keyring
+    (:func:`_gnome_keyring_name`). The keyring's file is that name with ``.keyring``, in
+    GNOME Keyring's folder (:func:`_gnome_keyrings_folder`). A file starting with the
+    encrypted file's header is encrypted. Any other file, an empty one included, is plain
+    text. GNOME Keyring writes the plain-text format for a keyring whose password is empty
+    or that has none (``gkm_secret_collection_save``).
+
+    A best-effort check, which fails open. No file at all is not GNOME Keyring's way of
+    keeping it on disk: another provider, such as KWallet or KeePassXC, or GNOME Keyring's
+    in-memory ``session`` collection. Those are not refused.
+
+    A copy of the token cache's function in src/azure_auth/auth/cache.py.
+
+    Args:
+        collection_path: The collection's own object path.
+
+    Returns:
+        The plain-text file, or None when the keyring is encrypted or has no file.
+
+    Raises:
+        HelperError: If the file is there but cannot be read.
+    """
+    name = _gnome_keyring_name(collection_path)
+    if name is None:
+        return None
+    file = _gnome_keyrings_folder() / f"{name}.keyring"
+    try:
+        with open(file, "rb") as stream:
+            header = stream.read(len(_ENCRYPTED_KEYRING_HEADER))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise HelperError(
+            f"Cannot tell whether the default keyring stores secrets encrypted: its file "
+            f"{file} cannot be read ({exc.strerror or type(exc).__name__})."
+        ) from exc
+    return None if header == _ENCRYPTED_KEYRING_HEADER else file
+
+
+def _gnome_keyring_name(collection_path: str) -> str | None:
+    """Return GNOME Keyring's name for a keyring, from the collection's object path.
+
+    GNOME Keyring writes the name into the path with each byte that is not an ASCII letter or
+    digit as ``_`` and two lowercase hex digits, so ``Default_5fkeyring`` is
+    ``Default_keyring``. Reading it back, ``_`` followed by two hex digits is that byte, and
+    any other character is itself (``gkd_secret_util_build_path`` and
+    ``decode_object_identifier`` in its ``daemon/dbus/gkd-secret-util.c``).
+
+    A copy of the token cache's function in src/azure_auth/auth/cache.py.
+
+    Args:
+        collection_path: The collection's object path.
+
+    Returns:
+        The name, or None when the path is not a collection's or the name could not be a file
+        name.
+    """
+    if not collection_path.startswith(_COLLECTION_PATH_PREFIX):
+        return None
+    escaped = collection_path[len(_COLLECTION_PATH_PREFIX) :]
+    name = bytearray()
+    index = 0
+    while index < len(escaped):
+        digits = escaped[index + 1 : index + 3]
+        if escaped[index] == "_" and len(digits) == 2 and set(digits) <= set(string.hexdigits):
+            name.append(int(digits, 16))
+            index += 3
+        else:
+            name += escaped[index].encode("utf-8")
+            index += 1
+    if not name or b"/" in name or b"\0" in name:
+        return None
+    return os.fsdecode(bytes(name))
+
+
+def _gnome_keyrings_folder() -> Path:
+    """Return the folder GNOME Keyring keeps its keyring files in.
+
+    ``$XDG_DATA_HOME/keyrings``, with ``~/.local/share`` for an unset or empty
+    ``XDG_DATA_HOME``, as GLib's ``g_get_user_data_dir`` gives. GNOME Keyring keeps using the
+    old ``~/.gnome2/keyrings`` when that folder is there and the new one is not
+    (``gkm_util_locate_keyrings_directory`` in its ``pkcs11/gkm/gkm-util.c``).
+
+    A copy of the token cache's function in src/azure_auth/auth/cache.py.
+
+    Returns:
+        The folder, which need not exist.
+    """
+    home = Path(os.path.expanduser("~"))
+    data_home = os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")
+    folder = Path(data_home) / "keyrings"
+    old = home / ".gnome2" / "keyrings"
+    if not folder.is_dir() and old.is_dir():
+        return old
+    return folder
 
 
 # -------------------------------------------------------------------------------- the store
