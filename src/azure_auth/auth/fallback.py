@@ -606,9 +606,17 @@ class Choices:
             NetworkError: If Entra ID could not be reached.
         """
         scope_list = list(scopes)
+        # Checked before the lock: once an account is chosen, requests for the client id run
+        # side by side, as on any context, and do not wait on one another's network round
+        # trips or a partner sign-in window.
+        chosen = self.context_for(client_id)
+        if chosen is not None:
+            return chosen.acquire_token(
+                scope_list, client_id=client_id, claims=claims, force_refresh=force_refresh
+            )
         with self._client_id_lock(client_id):
             chosen = self.context_for(client_id)
-            if chosen is not None:
+            if chosen is not None:  # chosen by another request for the client id meanwhile
                 return chosen.acquire_token(
                     scope_list, client_id=client_id, claims=claims, force_refresh=force_refresh
                 )

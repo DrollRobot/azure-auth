@@ -959,6 +959,44 @@ def test_a_request_the_partner_can_serve_uses_the_partner_account(
     assert accounts_used(fake_msal) == [PARTNER_USER]
 
 
+def test_requests_for_a_chosen_client_id_do_not_wait_on_one_another(
+    fake_msal: FakeMsal, routes: Routes
+) -> None:
+    """Once the client id has an account, a slow request holds up no other.
+
+    The lock that keeps two requests from choosing at once is taken only while nothing is
+    chosen. Held for every request, it made one slow token request, or a partner sign-in
+    window, hold up every other request for the client id, whatever its scopes.
+    """
+    entered = threading.Event()
+    release = threading.Event()
+
+    def partner_here(call: Call) -> Result:
+        """Answer at once, except a Graph request, which waits until released."""
+        if call.scopes == [GRAPH_SCOPE]:
+            entered.set()
+            assert release.wait(WAIT), "the slow request was never released"
+        return token_result("partner-token")
+
+    routes.partner_here = partner_here
+    auth = customer_context()
+    auth.acquire_token([ARM_SCOPE], client_id="app")  # chooses the partner account
+
+    slow = threading.Thread(target=lambda: auth.acquire_token([GRAPH_SCOPE], client_id="app"))
+    slow.start()
+    try:
+        assert entered.wait(WAIT)
+        quick = threading.Thread(
+            target=lambda: auth.acquire_token([ARM_SCOPE], client_id="app", force_refresh=True)
+        )
+        quick.start()
+        quick.join(WAIT)
+        assert not quick.is_alive(), "the request waited for the slow one"
+    finally:
+        release.set()
+        slow.join(WAIT)
+
+
 def test_a_refused_partner_falls_back_to_the_customer_account(
     fake_msal: FakeMsal, routes: Routes
 ) -> None:
