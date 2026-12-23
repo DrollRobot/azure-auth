@@ -13,7 +13,12 @@ must never be the first place it is seen to refuse a write.
 from __future__ import annotations
 
 import base64
+import functools
 import json
+import threading
+import time
+import types
+from collections.abc import Callable
 
 import httpx2
 import pytest
@@ -37,6 +42,7 @@ from tests.live.support import (
     token_scopes,
     token_user,
     walkthrough,
+    walkthrough_if_waiting,
 )
 
 pytestmark = [pytest.mark.unit]
@@ -136,6 +142,74 @@ def test_a_sign_in_that_returns_in_time_sounds_no_alarm(
     cancel_alarm()
     assert alarm is not None
     alarm.join(5)
+    assert alarms == []
+
+
+def test_a_sign_in_still_waiting_prints_its_steps_and_sounds_the_alarm(
+    alarms: list[None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(support, "PROMPT_ALARM_SECONDS", 0.01)
+    printed: list[str] = []
+    called = threading.Event()
+    monkeypatch.setattr(support, "print_past_capture", printed.append)
+    monkeypatch.setattr(alert_user, "main_for_tests", called.set)
+    with walkthrough_if_waiting("In the browser window, sign in with X."):
+        assert called.wait(5)
+    assert "1. In the browser window, sign in with X." in "".join(printed)
+
+
+def test_a_sign_in_returning_mid_print_waits_for_the_print_to_finish(
+    alarms: list[None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: the return did not wait, so pytest could go on to teardown while the
+    # timer thread still had its capture turned off.
+    monkeypatch.setattr(support, "PROMPT_ALARM_SECONDS", 0.01)
+    started = threading.Event()
+    events: list[str] = []
+
+    def slow_print(text: str) -> None:
+        started.set()
+        time.sleep(0.2)
+        events.append("printed")
+
+    monkeypatch.setattr(support, "print_past_capture", slow_print)
+    with walkthrough_if_waiting("In the browser window, sign in with X."):
+        assert started.wait(5)
+    events.append("returned")
+    assert events == ["printed", "returned"]
+
+
+def test_a_sign_in_that_has_returned_prints_nothing_when_its_timer_fires(
+    alarms: list[None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: a timer that fired as the sign-in returned still printed its steps,
+    # turning pytest's capture off and on from outside the test.
+    fired: list[Callable[[], None]] = []
+
+    class _HeldTimer:
+        """A timer that never fires by itself: the test fires it."""
+
+        daemon = False
+
+        def __init__(
+            self, interval: float, function: Callable[..., None], args: tuple[str, ...] = ()
+        ) -> None:
+            fired.append(functools.partial(function, *args))
+
+        def start(self) -> None:
+            pass
+
+        def cancel(self) -> None:
+            pass
+
+    printed: list[str] = []
+    monkeypatch.setattr(support, "print_past_capture", printed.append)
+    held = types.SimpleNamespace(Timer=_HeldTimer, Lock=threading.Lock)
+    monkeypatch.setattr(support, "threading", held)
+    with walkthrough_if_waiting("In the browser window, sign in with X."):
+        pass
+    fired[0]()
+    assert printed == []
     assert alarms == []
 
 

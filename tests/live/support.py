@@ -753,16 +753,6 @@ def cancel_alarm() -> None:
         _forced_alarm = None
 
 
-def _call_person(*steps: str) -> None:
-    """Print the steps and sound the alarm at once, for a sign-in still waiting.
-
-    Args:
-        *steps: The instructions, in order.
-    """
-    _print_steps(*steps)
-    alert_user.main_for_tests()
-
-
 def _print_steps(*steps: str) -> None:
     """Print a walkthrough's steps to the terminal, past pytest's capture of the test's output.
 
@@ -794,13 +784,29 @@ def walkthrough_if_waiting(*steps: str) -> Iterator[None]:
     """
     # A timer thread, so it fires whether the sign-in blocks this thread (the blocking
     # client) or a worker thread (the asynchronous clients hand MSAL to asyncio.to_thread).
-    timer = threading.Timer(PROMPT_ALARM_SECONDS, _call_person, args=steps)
+    # Printing turns pytest's capture off and on again, so the timer prints only while the
+    # sign-in is still waiting: once it has returned, pytest may be changing the capture
+    # itself, in teardown or a report. The lock makes the return wait for a print already
+    # under way, and the flag stops one that has not started.
+    printing = threading.Lock()
+    returned = False
+
+    def call_person() -> None:
+        with printing:
+            if returned:
+                return
+            _print_steps(*steps)
+        alert_user.main_for_tests()
+
+    timer = threading.Timer(PROMPT_ALARM_SECONDS, call_person)
     timer.daemon = True
     timer.start()
     try:
         yield
     finally:
         timer.cancel()
+        with printing:
+            returned = True
 
 
 def token_claims(token: str) -> dict[str, Any]:
