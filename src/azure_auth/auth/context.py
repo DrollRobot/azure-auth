@@ -56,6 +56,7 @@ from azure_auth.auth.errors import (
     AuthError,
     BrokerUnavailable,
     InteractionRequired,
+    PartnerSignInInterrupted,
     broker_status,
     entra_error_codes,
     error_from_msal_result,
@@ -1803,7 +1804,8 @@ class AuthContext:
             AuthError: If the sign-in failed, here or in the request whose window was waited
                 for: the same error for every request that waited. A sign-in interrupted by a
                 non-``Exception``, such as ``KeyboardInterrupt``, raises that in the thread
-                that opened the window, and an ``AuthError`` caused by it in the others.
+                that opened the window, and :class:`PartnerSignInInterrupted` caused by it in
+                the others.
             NetworkError: If Entra ID could not be reached.
         """
         key = (client_id, reauthenticate)
@@ -1845,8 +1847,9 @@ class AuthContext:
             running: The future of the running sign-in.
 
         Raises:
-            AuthError: The sign-in's own error, or one caused by the non-``Exception``, such
-                as ``KeyboardInterrupt``, that interrupted it.
+            AuthError: The sign-in's own error.
+            PartnerSignInInterrupted: Caused by the non-``Exception``, such as
+                ``KeyboardInterrupt``, that interrupted it.
             NetworkError: If the sign-in could not reach Entra ID.
         """
         try:
@@ -1855,7 +1858,9 @@ class AuthContext:
             if isinstance(exc, Exception):
                 raise  # The sign-in's own error, the same one its opener raised.
             # The interruption itself belongs to the thread that opened the window.
-            raise AuthError(f"The partner sign-in was interrupted ({type(exc).__name__})") from exc
+            raise PartnerSignInInterrupted(
+                f"The partner sign-in was interrupted ({type(exc).__name__})"
+            ) from exc
 
     def _end_partner_sign_in(
         self,
@@ -1887,7 +1892,9 @@ class AuthContext:
                 future.set_result(None)
             else:
                 future.set_exception(
-                    error if error is not None else AuthError("The partner sign-in was interrupted")
+                    error
+                    if error is not None
+                    else PartnerSignInInterrupted("The partner sign-in was interrupted")
                 )
 
     def _app(self, client_id: str, *, use_broker: bool = False) -> Any:

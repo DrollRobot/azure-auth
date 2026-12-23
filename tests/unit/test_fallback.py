@@ -14,6 +14,7 @@ import requests
 from msal import BrowserInteractionTimeoutError
 
 from azure_auth import AuthContext, Tenant, sync
+from azure_auth.auth import fallback
 from azure_auth.auth.errors import (
     AccountSelectionRequired,
     AuthError,
@@ -24,6 +25,7 @@ from azure_auth.auth.errors import (
     ConsentRequired,
     InteractionRequired,
     KeyringLocked,
+    PartnerSignInInterrupted,
     refused_by_entra,
     with_partner_error,
 )
@@ -331,6 +333,46 @@ def test_an_interrupted_sign_in_does_not_leave_waiters_waiting(
     fake_msal.interactive = lambda call: token_result("partner")
     home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
     assert fake_msal.methods().count("interactive") == 2
+
+
+@pytest.mark.regression
+def test_an_interrupted_sign_in_is_not_taken_for_entras_refusal(
+    fake_msal: FakeMsal, waiters: Callable[[int], None]
+) -> None:
+    """A waiter of a sign-in stopped by Ctrl-C raises the interruption, not the refusal.
+
+    Taken for the customer tenant's refusal, it would send the waiting request to the
+    customer account, though Entra refused nothing.
+    """
+    home = user_context()
+    view = partner_view(home)
+    refused = InteractionRequired("refused", tenant_id=CUSTOMER_GUID)
+    errors: list[BaseException] = []
+
+    def wait_for_the_sign_in() -> None:
+        """Wait, through the fallback, for the sign-in the main thread holds."""
+        try:
+            fallback._sign_in_partner(view, refused, RESOURCE, "app", reauthenticate=False, seen=0)
+        except AuthError as exc:
+            errors.append(exc)
+
+    waiter = threading.Thread(target=wait_for_the_sign_in)
+
+    def interactive(call: Call) -> Result:
+        """Start the waiter, then interrupt the sign-in once it waits."""
+        waiter.start()
+        waiters(1)
+        raise KeyboardInterrupt
+
+    fake_msal.interactive = interactive
+    with pytest.raises(KeyboardInterrupt):
+        home._sign_in_partner("app", RESOURCE, reauthenticate=False, seen=0)
+    waiter.join(WAIT)
+
+    assert len(errors) == 1
+    assert isinstance(errors[0], PartnerSignInInterrupted)
+    assert isinstance(errors[0].__cause__, KeyboardInterrupt)
+    assert not refused_by_entra(errors[0])
 
 
 def test_a_finished_sign_in_left_behind_is_not_waited_for(fake_msal: FakeMsal) -> None:

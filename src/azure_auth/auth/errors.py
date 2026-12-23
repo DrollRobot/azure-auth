@@ -188,6 +188,16 @@ class BrokerUnavailable(AuthError):
     """The authentication broker was required but cannot be used."""
 
 
+class PartnerSignInInterrupted(AuthError):
+    """A partner sign-in that this request waited for was stopped on this machine.
+
+    Raised in a request that waited for a partner sign-in window another request opened, when
+    a non-``Exception``, such as ``KeyboardInterrupt``, stopped that request. The interruption
+    itself is raised in the request that opened the window. Entra did not refuse anything, so
+    the GDAP fallback does not answer it with the customer account.
+    """
+
+
 class ManagedIdentityUnavailable(AuthError):
     """This host has no managed identity endpoint.
 
@@ -251,6 +261,7 @@ LOCAL_ERRORS: tuple[type[AuthError], ...] = (
     CertificateUnavailable,
     BrokerUnavailable,
     AccountSelectionRequired,
+    PartnerSignInInterrupted,
 )
 
 
