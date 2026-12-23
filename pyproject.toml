@@ -183,9 +183,9 @@ module = ["msal", "msal.*", "msal_extensions", "msal_extensions.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-# secretstorage is typed, but installed on Linux only (the disk-cache extra), so a type check
-# on Windows or macOS cannot find it
-module = ["secretstorage", "secretstorage.*"]
+# secretstorage and jeepney, which it is built on, are typed, but installed on Linux only (the
+# disk-cache extra), so a type check on Windows or macOS cannot find them
+module = ["secretstorage", "secretstorage.*", "jeepney", "jeepney.*"]
 ignore_missing_imports = true
 
 [tool.vulture]

@@ -50,6 +50,17 @@ class _ItemNotFound(_SecretStorageException):
     pass
 
 
+class _DBusErrorResponse(Exception):
+    """Stands in for jeepney's: a D-Bus error reply secretstorage has no name for."""
+
+
+def _fake_jeepney_wrappers() -> ModuleType:
+    """jeepney is installed with secretstorage, on Linux only; the tests run everywhere."""
+    module = ModuleType("jeepney.wrappers")
+    module.DBusErrorResponse = _DBusErrorResponse  # type: ignore[attr-defined]
+    return module
+
+
 class _Item:
     """One stored secret."""
 
@@ -87,6 +98,9 @@ class _Keyring:
         self.available = True
         # Whether the "default" alias names a collection yet; False until one is created.
         self.has_alias = True
+        # Raised by dbus_init, and by create_item: a bus socket or a D-Bus reply failing.
+        self.connect_error: Exception | None = None
+        self.create_error: Exception | None = None
 
     def is_locked(self) -> bool:
         return self.locked
@@ -116,6 +130,8 @@ class _Keyring:
         content_type: str = "text/plain",
     ) -> _Item:
         assert not self.locked, "wrote to a locked keyring"
+        if self.create_error is not None:
+            raise self.create_error
         item = _Item(self, label, attributes, secret)
         self.items.append(item)
         return item
@@ -141,6 +157,8 @@ def _fake_secretstorage(keyring: _Keyring) -> ModuleType:
     module = ModuleType("secretstorage")
 
     def dbus_init() -> _Connection:
+        if keyring.connect_error is not None:
+            raise keyring.connect_error
         if not keyring.available:
             raise _NotAvailable("no Secret Service on the session bus")
         return _Connection()
@@ -262,6 +280,8 @@ def helper(
 ) -> Iterator[ModuleType]:
     """The script as a module, on Linux, against the fakes, run in an empty folder."""
     monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage(keyring))
+    monkeypatch.setitem(sys.modules, "jeepney", ModuleType("jeepney"))
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", _fake_jeepney_wrappers())
     monkeypatch.delitem(sys.modules, "tpm_entra_certificate", raising=False)
     monkeypatch.syspath_prepend(str(SCRIPTS))
     module = importlib.import_module("tpm_entra_certificate")
@@ -527,6 +547,56 @@ def test_the_software_provider_needs_the_keyring(
     assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
 
     assert "Cannot reach the keyring" in capsys.readouterr().err
+
+
+@pytest.mark.regression
+def test_a_bus_socket_that_cannot_be_used_is_reported(
+    helper: ModuleType, keyring: _Keyring, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A tmux or SSH session that outlived the desktop session's bus socket.
+    keyring.connect_error = FileNotFoundError(2, "No such file or directory")
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    assert "Cannot reach the keyring" in capsys.readouterr().err
+
+
+@pytest.mark.regression
+def test_a_dbus_error_reply_to_the_write_is_reported(
+    helper: ModuleType, keyring: _Keyring, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A keyring such as KeePassXC or KWallet denying this client.
+    keyring.create_error = _DBusErrorResponse("org.freedesktop.DBus.Error.AccessDenied")
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    err = capsys.readouterr().err
+    assert "Cannot reach the keyring" in err
+    assert "AccessDenied" in err
+    assert keyring.items == []
+
+
+def test_a_failed_cer_write_is_not_reported_as_the_keyrings(
+    helper: ModuleType,
+    keyring: _Keyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The .cer file is written while the keyring is open; its error is its own.
+    real_open = Path.open
+
+    def racing_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if path.suffix == ".cer":
+            raise FileExistsError(17, "File exists", str(path))
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", racing_open)
+
+    assert run(helper, "new", "--subject", "my-app", "--provider", "software") == 1
+
+    err = capsys.readouterr().err
+    assert "File exists" in err
+    assert "Cannot reach the keyring" not in err
 
 
 def test_a_locked_keyring_is_unlocked_with_its_prompt(

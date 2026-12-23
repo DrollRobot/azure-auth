@@ -56,6 +56,10 @@ class _Locked(_SecretStorageError):
     """Stands in for ``secretstorage.LockedException``."""
 
 
+class _DBusErrorResponse(Exception):
+    """Stands in for jeepney's: a D-Bus error reply secretstorage has no name for."""
+
+
 class _NotFound(_SecretStorageError):
     """Stands in for ``secretstorage.ItemNotFoundException``."""
 
@@ -83,10 +87,14 @@ class _Keyring:
         created_path: The collection ``get_default_collection`` creates.
         read_alias: False when the service does not answer ``ReadAlias``.
         collections: Each collection's items, by its object path.
+        connect_error: Raised by ``dbus_init``, as a bus socket that cannot be used does.
+        search_error: Raised by ``search_items``, as a D-Bus error reply does.
     """
 
     def __init__(self) -> None:
         self.available = True
+        self.connect_error: Exception | None = None
+        self.search_error: Exception | None = None
         self.locked = False
         self.locks_after_check = False
         self.alias_moves_after_check: str | None = None
@@ -175,6 +183,8 @@ class _Collection:
         return False
 
     def search_items(self, attributes: dict[str, str]) -> Iterator[_Item]:
+        if self._keyring.search_error is not None:
+            raise self._keyring.search_error
         for item in list(self._items()):
             if all(item.attributes.get(key) == value for key, value in attributes.items()):
                 yield item
@@ -210,6 +220,8 @@ def _fake_secretstorage(keyring: _Keyring) -> types.ModuleType:
     """Build a ``secretstorage`` module whose collections are ``keyring``'s."""
 
     def dbus_init() -> _Connection:
+        if keyring.connect_error is not None:
+            raise keyring.connect_error
         if not keyring.available:
             raise _ServiceNotAvailable("Environment variable DBUS_SESSION_BUS_ADDRESS is unset")
         return _Connection()
@@ -295,6 +307,11 @@ def keyring(monkeypatch: pytest.MonkeyPatch, folders: _Folders) -> _Keyring:
     """
     store = _Keyring()
     monkeypatch.setitem(sys.modules, "secretstorage", _fake_secretstorage(store))
+    # jeepney comes with secretstorage, on Linux only; these tests run everywhere.
+    wrappers = types.ModuleType("jeepney.wrappers")
+    wrappers.DBusErrorResponse = _DBusErrorResponse  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "jeepney", types.ModuleType("jeepney"))
+    monkeypatch.setitem(sys.modules, "jeepney.wrappers", wrappers)
     monkeypatch.setattr("azure_auth.auth.cache._LINUX", True)
     monkeypatch.setattr("azure_auth.auth.cache._WINDOWS", False)
     monkeypatch.setattr("azure_auth.auth.cache._disk_caches", {})
@@ -422,6 +439,42 @@ def test_without_a_secret_service_the_disk_cache_is_unavailable(
 
     with pytest.raises(CacheEncryptionUnavailable, match="DBUS_SESSION_BUS_ADDRESS"):
         build_cache("disk", tmp_path / "cache.bin")
+
+
+@pytest.mark.regression
+@pytest.mark.parametrize(
+    "error",
+    [
+        # A tmux or SSH session that outlived the desktop session's bus socket.
+        FileNotFoundError(2, "No such file or directory"),
+        # su without a login shell keeps another user's /run/user/<uid>/bus.
+        PermissionError(13, "Permission denied"),
+    ],
+    ids=["socket-gone", "socket-not-ours"],
+)
+def test_a_bus_socket_that_cannot_be_used_makes_the_disk_cache_unavailable(
+    keyring: _Keyring, tmp_path: Path, error: OSError
+) -> None:
+    keyring.connect_error = error
+
+    with pytest.raises(CacheEncryptionUnavailable, match=error.strerror or "") as caught:
+        build_cache("disk", tmp_path / "cache.bin")
+
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.regression
+def test_a_dbus_error_reply_makes_the_disk_cache_unavailable(
+    keyring: _Keyring, tmp_path: Path
+) -> None:
+    # A keyring such as KeePassXC or KWallet denying this client.
+    denied = _DBusErrorResponse("org.freedesktop.DBus.Error.AccessDenied")
+    keyring.search_error = denied
+
+    with pytest.raises(CacheEncryptionUnavailable, match="AccessDenied") as caught:
+        delete_cache(tmp_path / "cache.bin")
+
+    assert caught.value.__cause__ is denied
 
 
 # ---------------------------------------------------------------------------- a locked keyring

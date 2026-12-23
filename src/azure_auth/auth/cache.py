@@ -280,12 +280,18 @@ class _SecretServicePersistence:
         """
         try:
             import secretstorage
+            from jeepney.wrappers import DBusErrorResponse
         except ImportError as exc:
             raise CacheEncryptionUnavailable(
                 "cache='disk' on Linux needs the disk-cache extra, which keeps the tokens in "
                 "the desktop's keyring: install azure-auth[disk-cache]. "
                 "Use cache='memory' instead."
             ) from exc
+        # secretstorage turns only some failures into SecretStorageException. A bus socket that
+        # is gone or belongs to another user raises OSError, and a D-Bus error reply it has no
+        # name for, such as a keyring denying access, raises jeepney's DBusErrorResponse. Only
+        # D-Bus calls run in the callers' blocks, so these come from the keyring. The unlock
+        # prompt's TimeoutError, an OSError, is KeyringLocked before it gets here.
         try:
             with contextlib.closing(secretstorage.dbus_init()) as connection:
                 collection = _resolve_default_collection(secretstorage, connection)
@@ -301,10 +307,10 @@ class _SecretServicePersistence:
                 f"The keyring holding the token cache {self._location} was locked while it "
                 "was being used."
             ) from exc
-        except secretstorage.SecretStorageException as exc:
+        except (secretstorage.SecretStorageException, DBusErrorResponse, OSError) as exc:
             raise CacheEncryptionUnavailable(
-                f"Cannot use the keyring for the token cache {self._location}: {exc}. "
-                "Use cache='memory' instead."
+                f"Cannot use the keyring for the token cache {self._location}: "
+                f"{exc or type(exc).__name__}. Use cache='memory' instead."
             ) from exc
 
     def _refuse_plain_text(self, collection_path: str) -> None:

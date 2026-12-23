@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["cryptography>=42", "secretstorage>=3.5"]
+# dependencies = ["cryptography>=42", "jeepney>=0.6", "secretstorage>=3.5"]
 # ///
 """Create, list, export and remove TPM-backed certificates for Entra ID app sign-in, on Linux.
 
@@ -124,6 +124,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.serialization import pkcs12
 from cryptography.x509.oid import NameOID
+from jeepney.wrappers import DBusErrorResponse
 
 SCRIPT_VERSION = "1.0.0"
 
@@ -610,11 +611,17 @@ class KeyringEntries:
 
         Returns:
             The certificates, in no order.
+
+        Raises:
+            HelperError: If the Secret Service fails to list them.
         """
         query = {"service": KEYRING_SERVICE, "application": _APPLICATION}
         found = []
-        for item in self._collection.search_items(query):
-            attributes = item.get_attributes()
+        with _keyring_errors():
+            entries = [
+                (item, item.get_attributes()) for item in self._collection.search_items(query)
+            ]
+        for item, attributes in entries:
             found.append(
                 StoredCertificate(
                     subject=attributes.get(_SUBJECT_ATTRIBUTE, ""),
@@ -659,12 +666,13 @@ class KeyringEntries:
             _SUBJECT_ATTRIBUTE: subject,
             _NOT_AFTER_ATTRIBUTE: expires.isoformat(),
         }
-        item = self._collection.create_item(
-            f"Entra certificate {subject} ({thumbprint})",
-            attributes,
-            base64.b64encode(pfx),
-            replace=False,
-        )
+        with _keyring_errors():
+            item = self._collection.create_item(
+                f"Entra certificate {subject} ({thumbprint})",
+                attributes,
+                base64.b64encode(pfx),
+                replace=False,
+            )
         return StoredCertificate(subject, thumbprint, expires, "software", item)
 
     @staticmethod
@@ -674,8 +682,10 @@ class KeyringEntries:
         Raises:
             HelperError: If the entry holds no readable PFX.
         """
+        with _keyring_errors():
+            secret = stored.source.get_secret()
         try:
-            pfx = base64.b64decode(stored.source.get_secret(), validate=True)
+            pfx = base64.b64decode(secret, validate=True)
             certificate = pkcs12.load_key_and_certificates(pfx, None)[1]
         except ValueError as exc:
             raise HelperError(
@@ -687,8 +697,13 @@ class KeyringEntries:
 
     @staticmethod
     def delete(stored: StoredCertificate) -> None:
-        """Delete the keyring entry, and with it the private key."""
-        stored.source.delete()
+        """Delete the keyring entry, and with it the private key.
+
+        Raises:
+            HelperError: If the Secret Service fails to delete it.
+        """
+        with _keyring_errors():
+            stored.source.delete()
 
 
 @contextlib.contextmanager
@@ -706,8 +721,10 @@ def open_keyring() -> Iterator[KeyringEntries]:
             dismissed the unlock prompt or did not answer it within
             ``_UNLOCK_TIMEOUT_SECONDS``.
     """
-    try:
-        with contextlib.closing(secretstorage.dbus_init()) as connection:
+    with _keyring_errors():
+        connection = secretstorage.dbus_init()
+    with contextlib.closing(connection):
+        with _keyring_errors():
             collection = _resolve_default_collection(connection)
             if collection.is_locked():
                 try:
@@ -719,9 +736,28 @@ def open_keyring() -> Iterator[KeyringEntries]:
                     ) from exc
                 if dismissed or collection.is_locked():
                     raise HelperError("The keyring is locked, and its unlock prompt was dismissed.")
-            yield KeyringEntries(collection)
-    except secretstorage.SecretStorageException as exc:
-        raise HelperError(f"Cannot reach the keyring (the Secret Service): {exc}") from exc
+        # Outside _keyring_errors: the command runs here, and its own file errors are its own.
+        yield KeyringEntries(collection)
+
+
+@contextlib.contextmanager
+def _keyring_errors() -> Iterator[None]:
+    """Report a failed Secret Service call as a HelperError.
+
+    secretstorage turns only some failures into SecretStorageException. A bus socket that is
+    gone or belongs to another user raises OSError. A D-Bus error reply it has no name for,
+    such as a keyring denying access, raises jeepney's DBusErrorResponse. Wrap only D-Bus
+    calls in it, so an OSError from writing a file is not reported as the keyring's.
+
+    Raises:
+        HelperError: If the calls raise any of the three.
+    """
+    try:
+        yield
+    except (secretstorage.SecretStorageException, DBusErrorResponse, OSError) as exc:
+        raise HelperError(
+            f"Cannot reach the keyring (the Secret Service): {exc or type(exc).__name__}"
+        ) from exc
 
 
 def _resolve_default_collection(connection: Any) -> Any:
