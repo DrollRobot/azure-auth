@@ -498,6 +498,32 @@ def test_a_token_still_cached_at_home_does_not_stand_in_for_the_new_sign_in(
     assert fake_msal.methods() == ["silent", "silent", "interactive", "silent"]
 
 
+@pytest.mark.regression
+@pytest.mark.parametrize(
+    "scopes",
+    [["email", "https://graph.microsoft.com/User.Read"], ["User.Read"]],
+    ids=["email-first", "no-url"],
+)
+def test_the_partner_tenant_is_asked_about_the_resource_of_a_scope_with_a_url(
+    fake_msal: FakeMsal, routes: Routes, scopes: list[str]
+) -> None:
+    """A first scope with no URL names no resource: it is skipped, and Graph has the rest.
+
+    Asking the partner tenant for ``/.default`` would be refused as an invalid scope, taken for
+    a saved sign-in that stopped working, and open a password window for nothing.
+    """
+    routes.partner_here = lambda call: refusal(50020)
+    routes.partner_home = lambda call: token_result("home-token")
+
+    with pytest.raises(InteractionRequired):
+        partner_view().acquire_token(scopes, client_id="app")
+
+    assert interactive_calls(fake_msal) == []
+    check = fake_msal.calls[1]
+    assert check.scopes == ["https://graph.microsoft.com/.default"]
+    assert check.app.authority.endswith(TENANT_GUID)
+
+
 def test_a_refusal_the_partner_tenant_does_not_share_is_raised_without_a_window(
     fake_msal: FakeMsal, routes: Routes
 ) -> None:

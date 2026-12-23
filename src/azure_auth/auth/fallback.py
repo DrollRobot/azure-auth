@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from azure_auth.auth.context import AuthContext
     from azure_auth.auth.tenant import Tenant
+    from azure_auth.clouds import Cloud
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,17 +65,27 @@ ALREADY_CHOSEN = (
 _TOO_OLD_CODES = frozenset({50078, 70043})
 
 
-def _resource(scopes: list[str]) -> str:
-    """Name the resource a token request is for, from its first scope.
+def _resource(scopes: list[str], cloud: Cloud) -> str:
+    """Name the resource a token request is for, from its first scope with a resource URL.
+
+    A scope with no resource URL, such as ``email`` (which clients pass as it is) or
+    ``User.Read`` given straight to ``acquire_token``, names none, so it is skipped. When no
+    scope has a URL, the resource is the cloud's Microsoft Graph: Entra reads a scope with no
+    URL as a Graph scope.
 
     Args:
         scopes: The scopes requested.
+        cloud: The cloud of the context the request is for.
 
     Returns:
-        The first scope without its last path segment: ``https://graph.microsoft.com`` for
-        ``https://graph.microsoft.com/User.Read``.
+        The scope without its last path segment: ``https://graph.microsoft.com`` for
+        ``https://graph.microsoft.com/User.Read``. Never empty, so the partner tenant is never
+        asked for ``/.default``.
     """
-    return scopes[0].rpartition("/")[0]
+    for scope in scopes:
+        if "://" in scope:
+            return scope.rpartition("/")[0]
+    return cloud.graph
 
 
 def _with_sentence(error: AuthError, sentence: str) -> AuthError:
@@ -247,7 +258,7 @@ def through_partner(
         return view._acquire_once(scopes, client_id, claims, force_refresh, pick_account=False)
     except InteractionRequired as exc:
         refused = exc
-    resource = _resource(scopes)
+    resource = _resource(scopes, view.tenant.cloud)
     if not view._partner_signs_in:
         raise _quiet_refusal(view, refused, resource, client_id)
     if refused.error is None:  # MSAL found nothing: no sign-in for this client id

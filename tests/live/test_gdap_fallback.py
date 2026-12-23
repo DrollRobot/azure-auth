@@ -77,6 +77,40 @@ async def test_a_graph_client_falls_back_to_the_customer_account(user_auth: Auth
     assert organization[0]["id"] == customer.tenant.id
 
 
+@pytest.mark.regression
+async def test_a_first_scope_with_no_url_does_not_sign_the_partner_in_again(
+    user_auth: AuthContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``email`` first names no resource: the partner tenant is asked about Graph's.
+
+    When the customer tenant refuses, the partner tenant is asked for a new token for the
+    same resource, to learn whether the partner's saved sign-in still works. Asked for
+    ``/.default`` instead, it refused the scope, and the partner was sent to sign in again
+    for nothing. Here the partner's sign-in works, so the customer tenant's refusal stands and
+    the customer account reads Graph, with no new partner sign-in.
+    """
+    async with GraphClient(user_auth) as home:
+        ensure_sign_in(home)
+    partner_sign_ins: list[str] = []
+    real_sign_in = user_auth._sign_in_partner
+
+    def counting_sign_in(client_id: str, resource: str, **kwargs: object) -> object:
+        partner_sign_ins.append(resource)
+        return real_sign_in(client_id, resource, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(user_auth, "_sign_in_partner", counting_sign_in)
+    customer = customer_context(user_auth)
+
+    async with GraphClient(customer, scopes=["email", "User.Read"]) as graph:
+        with walkthrough_if_waiting(sign_in_step("browser", GDAP_FALLBACK_USERNAME)):
+            organization = await graph.get_all("/organization", params=ORGANIZATION_ID)
+    user_auth.flush_cache()
+
+    assert partner_sign_ins == []
+    assert customer.username_for(graph) == GDAP_FALLBACK_USERNAME
+    assert organization[0]["id"] == customer.tenant.id
+
+
 @needs_exchange_sign_in
 async def test_login_all_moves_graph_and_exchange_to_the_customer_account(
     user_auth: AuthContext,
