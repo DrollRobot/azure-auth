@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-23 - Username-only sign-in, Linux disk cache, GDAP fallback
+
 ### Added
 
 - `cache="disk"` and `delete_cache()` work on Linux, keeping the tokens in the desktop's
@@ -263,7 +265,8 @@ Also included, but not yet verified: application sign-in with a secret or certif
 Windows broker, clients for Azure Resource Manager, Exchange Online, Security & Compliance
 and Key Vault, blocking versions of every client, and GDAP access to managed tenants.
 
-[Unreleased]: https://github.com/DrollRobot/azure-auth/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/DrollRobot/azure-auth/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/DrollRobot/azure-auth/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/DrollRobot/azure-auth/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/DrollRobot/azure-auth/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/DrollRobot/azure-auth/compare/v0.12.0...v0.13.0
