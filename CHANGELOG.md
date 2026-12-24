@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   like `TPMEntraCertificate.ps1` on Windows, with the private key in the TPM or the keyring.
   Sign-in with a key in a Linux TPM is not supported yet.
 - `get_tenant_context(tenant, username=...)` signs in with that customer account where Entra
-  refuses the GDAP sign-in.
+  refuses the GDAP sign-in. `username_for(client)` and `partner_error_for(client)` tell which
+  account each client uses and why. `login_all(*clients)` signs every client in with one
+  account. When both accounts fail, `AuthError.partner_error` holds the partner's error.
 - `AuthContext(lookup_timeout=...)` sets how long each tenant lookup the context runs waits
   for a sign-in host, including those of `get_tenant_context()`.
 
@@ -27,19 +29,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for a user sign-in: they find it from the username. `Tenant.lookup_user()` runs the same
   lookup on its own. A personal Microsoft account address signs in at the personal-account
   tenant.
+- **Breaking:** a tenant lookup no longer asks the China sign-in host unless China is named, in
+  `cloud`, `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits for
+  the timeout. A name that is a tenant in China and in another cloud now finds the other
+  cloud's tenant instead of raising `AmbiguousTenant`.
 - A tenant lookup waits up to 10 seconds for a sign-in host, not 30.
+- A GDAP customer context signs the partner in again when the customer tenant refuses the
+  partner's token because the partner has no sign-in for that client id, signed in too long
+  ago for Conditional Access, or has a saved sign-in that no longer works.
 - The Windows certificate script is now `TPMEntraCertificate.ps1`, and also lists, exports and
   removes certificates. Run `TPMEntraCertificate.ps1 -New` where you ran
   `New-TPMEntraCertificate.ps1`.
-
 - On Linux, a disk cache written by an earlier version, through PyGObject, is not read. Sign
   in again.
-
-- A tenant lookup no longer asks the China sign-in host unless China is named, in `cloud`,
-  `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits for the
-  timeout.
-  A name that is a tenant in China and in another cloud now finds the other cloud's tenant
-  instead of raising `AmbiguousTenant`.
 
 ### Security
 
