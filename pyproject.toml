@@ -54,7 +54,7 @@ disk-cache = [
 
 [dependency-groups]
 docs = [
-    "zensical>=0.1.6,<0.2",  # below 1.0: bound to the minor, see dependabot.yml
+    "zensical>=0.1.6,<0.2",
     "mkdocstrings-python>=2.0.11,<3",
     "types-pyyaml>=6.0,<7",
     "jinja2>=3.1.6",  # added by audit-dependencies
@@ -97,8 +97,6 @@ dev = [
 required-version = ">=0.13.7"
 
 [tool.uv.extra-build-variables]
-# PyYAML has no prebuilt cp315 wheel, so on that Python it builds from source, and
-# its optional C extension needs a compiler (MSVC on Windows). Build it as pure Python.
 # Remove once PyYAML publishes a cp315 wheel.
 pyyaml = { PYYAML_FORCE_LIBYAML = "0" }
 
