@@ -17,7 +17,7 @@ The high-level goals of this package.
 
 - Support delegated user and application auth.
 - For delegated user, support interactive browser auth.
-- For applications, supports secret and certificate auth. (including TMP-bound certs)
+- For applications, supports secret and certificate auth. (including TPM-bound certs)
 - On Azure hosts, supports managed identity auth.
 - Provides clients for Graph, Exchange, IPPS, Azure (ARM) and Keyvault.
 - Support for the Exchange REST endpoints.
@@ -35,7 +35,7 @@ The high-level goals of this package.
 
 ### Todo
 
-- Platform support: Linux
+- Sign in with a key in a Linux TPM.
 
 ## Documentation
 
