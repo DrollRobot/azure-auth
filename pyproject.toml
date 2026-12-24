@@ -1,6 +1,6 @@
 [project]
 name = "azure-auth"
-version = "0.14.0"
+version = "0.15.0"
 description = "A collection of clients and helper functions for authentication with Azure, Graph, Exchange, and other Microsoft cloud systems."
 readme = "README.md"
 requires-python = ">=3.11"
