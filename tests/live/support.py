@@ -6,8 +6,8 @@ Environment variables:
   tenant may be in any cloud; every context the tests build finds which by itself.
 * ``AZURE_AUTH_TEST_GRAPH=1``: the user may sign in to Microsoft Graph Command Line Tools in
   the tenant. The Graph tests and the consent baseline need it; without it they skip, and the
-  Exchange and ARM tests run on their own. A tenant can block the application, and the China
-  cloud does not have it.
+  Exchange, ARM and GDAP tests run on their own. A tenant can block the application, and the
+  China cloud does not have it.
 * ``AZURE_AUTH_TEST_APP_CLIENT_ID`` and ``AZURE_AUTH_TEST_CERT_THUMBPRINT``: app-flow tests
   with a certificate in ``CurrentUser\\My`` (needs ``Organization.Read.All`` on Graph). The
   thumbprints are Windows only, ignored elsewhere. With
@@ -123,8 +123,9 @@ from tests import alert_user, cache_aging, consent_reset
 from tests.certs import TestCertificate, make_certificate
 from tests.interactive_runs import print_past_capture
 
-# The GDAP test's scopes, on the home tenant and on each customer tenant.
-GDAP_SCOPES = ["DelegatedAdminRelationship.Read.All", "Organization.Read.All"]
+# The GDAP tests. GDAP needs no consent in the partner tenant, so these neither restore the
+# consent baseline nor need AZURE_AUTH_TEST_GRAPH.
+GDAP_TEST_FILES = frozenset({"test_gdap.py", "test_gdap_fallback.py"})
 
 # The consent baseline: exactly the Graph scopes the Graph command-line application is
 # granted in the tenant while the live tests run, no more and no fewer, and no grant for any
@@ -148,7 +149,6 @@ BASELINE_SCOPES = [
     # recycle bin, which takes the second.
     "User.ReadWrite.All",
     "User.DeleteRestore.All",
-    *(GDAP_SCOPES if os.environ.get("AZURE_AUTH_TEST_GDAP") == "1" else []),
 ]
 
 # A delegated scope the baseline does not grant the Graph command-line application. The
@@ -315,6 +315,19 @@ needs_arm_or_keyvault = pytest.mark.skipif(
 # command-line application; the application's certificates need the application.
 KEEPS_CONSENT = bool(TENANT and USERNAME and GRAPH)
 KEEPS_CERTIFICATES = HAS_APP_CERTIFICATE
+
+
+def uses_consent_baseline(test_file: Path) -> bool:
+    """Say whether a live test file's tests run on the consent baseline.
+
+    Args:
+        test_file: The test module's path.
+
+    Returns:
+        ``False`` for the GDAP tests (``GDAP_TEST_FILES``), which must leave consent as it is.
+    """
+    return test_file.name not in GDAP_TEST_FILES
+
 
 # The common name of every certificate a test uploads to the application. restore_baseline
 # takes each one back off; the certificates the application is configured with stay.

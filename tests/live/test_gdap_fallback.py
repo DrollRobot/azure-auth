@@ -23,7 +23,6 @@ from tests.live.support import (
     ensure_sign_in,
     needs_exchange_sign_in,
     needs_gdap_fallback,
-    needs_graph,
     needs_user,
     sign_in_step,
     walkthrough_if_waiting,
@@ -35,7 +34,6 @@ pytestmark = [
     pytest.mark.interactive,
     pytest.mark.anyio,
     needs_user,
-    needs_graph,
     needs_gdap_fallback,
 ]
 

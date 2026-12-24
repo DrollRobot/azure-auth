@@ -2,7 +2,8 @@
 
 Nothing here runs unless the environment names a tenant; ``support.py`` lists the variables.
 
-Every live test starts from the consent baseline: the Graph application is granted exactly
+Every live test but the GDAP ones (``GDAP_TEST_FILES`` in ``support.py``, which leave consent
+as it is) starts from the consent baseline: the Graph application is granted exactly
 ``BASELINE_SCOPES`` in the tenant, no more and no fewer (see ``support.py``). A tenant whose
 users may not use the Graph application (``AZURE_AUTH_TEST_GRAPH`` unset) has no baseline to
 keep; its Graph tests skip, and nothing else depends on the baseline.
@@ -60,6 +61,7 @@ from tests.live.support import (
     cancel_alarm,
     live_user_auth,
     restore_baseline,
+    uses_consent_baseline,
 )
 
 # The interactive test that revokes the account's sessions, which kills every sign-in the
@@ -179,7 +181,7 @@ def pytest_terminal_summary(
         )
 
 
-@pytest.fixture(scope="session", autouse=True)
+@pytest.fixture(scope="session")
 def consent_baseline(_live_cache_path: Path, request: pytest.FixtureRequest) -> None:
     """Restore the exact baseline once, before the first live test runs.
 
@@ -192,6 +194,13 @@ def consent_baseline(_live_cache_path: Path, request: pytest.FixtureRequest) -> 
             _live_cache_path,
             may_remove=lambda: bool(request.getfixturevalue("_remote_disposable_confirmed")),
         )
+
+
+@pytest.fixture(autouse=True)
+def _consent_baseline_first(request: pytest.FixtureRequest) -> None:
+    """Ask for :func:`consent_baseline` before every test that runs on the baseline."""
+    if uses_consent_baseline(request.node.path):
+        request.getfixturevalue("consent_baseline")
 
 
 @pytest.fixture(autouse=True)
@@ -208,7 +217,8 @@ def _baseline_after_state_changes(
     changes_state = node.get_closest_marker("interactive") or node.get_closest_marker(
         "destructive_remote"
     )
-    if not (changes_state and (KEEPS_CONSENT or KEEPS_CERTIFICATES)):
+    keeps = uses_consent_baseline(node.path) and (KEEPS_CONSENT or KEEPS_CERTIFICATES)
+    if not (changes_state and keeps):
         yield
         return
     disposable = bool(request.getfixturevalue("_remote_disposable_confirmed"))

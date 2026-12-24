@@ -38,7 +38,6 @@ from azure_auth.constants import GRAPH_APP_ID
 from azure_auth.sync import ExchangeClient as BlockingExchangeClient
 from azure_auth.sync import GraphClient as BlockingGraphClient
 from tests.live.support import (
-    GDAP_SCOPES,
     GDAP_TENANTS,
     ReadOnlyCmdlets,
     _flag,
@@ -47,7 +46,6 @@ from tests.live.support import (
     ensure_token,
     live_user_auth,
     needs_gdap_tenant,
-    needs_graph,
     needs_user,
     token_claims,
 )
@@ -104,13 +102,18 @@ def home_tenant_of(claims: dict[str, object]) -> str:
 
 
 @needs_user
-@needs_graph
 @_flag("AZURE_AUTH_TEST_GDAP")
 async def test_gdap_loop_reaches_customer_tenants_without_prompting(
     user_auth: AuthContext,
 ) -> None:
-    async with GraphClient(user_auth, scopes=GDAP_SCOPES) as home:
+    async with GraphClient(user_auth) as home:
         ensure_sign_in(home)
+        granted = {scope.lower() for scope in await home.granted_scopes()}
+        if "delegatedadminrelationship.read.all" not in granted:
+            pytest.skip(
+                "list_customers() needs DelegatedAdminRelationship.Read.All, which the home"
+                " tenant has not granted the application"
+            )
         customers = await home.list_customers()
     assert customers, "the home tenant has no GDAP customers"
     # Every customer comes with its id and name, each tenant once.
@@ -123,7 +126,7 @@ async def test_gdap_loop_reaches_customer_tenants_without_prompting(
     skipped: list[str] = []
     for tenant_id in tenant_ids[:5]:
         customer = user_auth.get_tenant_context(tenant_id)
-        async with GraphClient(customer, scopes=GDAP_SCOPES[1:]) as graph:
+        async with GraphClient(customer, scopes=["Organization.Read.All"]) as graph:
             try:
                 organization = await graph.get_all("/organization")
             except (ConsentRequired, InteractionRequired) as error:
@@ -155,7 +158,7 @@ async def test_gdap_reads_a_customers_directory_without_prompting(
     Measured 2026-10-17: a token without them, which is what the broker issues, gets
     ``403 Authentication_Unauthorized: User was not found`` on every call.
     """
-    async with GraphClient(user_auth, scopes=GDAP_SCOPES) as home:
+    async with GraphClient(user_auth) as home:
         ensure_sign_in(home)
     customer = user_auth.get_tenant_context(tenant)
     assert customer is not user_auth, f"{tenant} is the home tenant"
@@ -195,7 +198,7 @@ async def test_gdap_names_what_a_customer_has_not_granted(
     ``ConsentRequired`` without asking Entra for the missing scope. The scope is the first of
     a few read-only ones that the customer's ``granted_scopes()`` lacks.
     """
-    async with GraphClient(user_auth, scopes=GDAP_SCOPES) as home:
+    async with GraphClient(user_auth) as home:
         ensure_sign_in(home)
     customer = user_auth.get_tenant_context(tenant)
 
@@ -481,7 +484,7 @@ async def test_grant_when_possible_adds_a_scope_in_a_customer_tenant(
     the grant back as it was, pass or fail. Measured 2026-10-17: Entra honours the change
     after about a minute.
     """
-    async with GraphClient(user_auth, scopes=GDAP_SCOPES) as home:
+    async with GraphClient(user_auth) as home:
         ensure_sign_in(home)
 
     for tenant in GDAP_TENANTS:

@@ -19,6 +19,7 @@ import threading
 import time
 import types
 from collections.abc import Callable
+from pathlib import Path
 
 import httpx2
 import pytest
@@ -29,7 +30,7 @@ from azure_auth.sync import ExchangeClient as BlockingExchangeClient
 from tests import alert_user
 from tests.fake_http import Recorder, fake_jwt, ok
 from tests.fakes import FakeMsal, token_result
-from tests.live import support
+from tests.live import support, test_gdap, test_gdap_fallback, test_graph_client
 from tests.live.support import (
     BASELINE_SCOPES,
     ReadOnlyCmdlets,
@@ -64,6 +65,29 @@ def jwt_with(scp: str | None) -> str:
 
     payload = {} if scp is None else {"scp": scp}
     return f"{segment({'alg': 'none'})}.{segment(payload)}.signature"
+
+
+@pytest.mark.parametrize("module", [test_gdap, test_gdap_fallback])
+def test_gdap_tests_run_without_the_graph_setting(module: types.ModuleType) -> None:
+    """GDAP needs no consent in the partner tenant, so ``AZURE_AUTH_TEST_GRAPH`` skips none."""
+    marked = [module, *(value for name, value in vars(module).items() if name.startswith("test_"))]
+    reasons = [
+        mark.kwargs.get("reason", "")
+        for target in marked
+        for mark in getattr(target, "pytestmark", [])
+    ]
+    assert "set AZURE_AUTH_TEST_GRAPH=1" not in reasons
+
+
+@pytest.mark.parametrize("module", [test_gdap, test_gdap_fallback])
+def test_gdap_tests_leave_consent_as_it_is(module: types.ModuleType) -> None:
+    assert module.__file__ is not None
+    assert not support.uses_consent_baseline(Path(module.__file__))
+
+
+def test_other_live_tests_start_from_the_consent_baseline() -> None:
+    assert test_graph_client.__file__ is not None
+    assert support.uses_consent_baseline(Path(test_graph_client.__file__))
 
 
 def test_token_scopes_reads_the_scp_claim() -> None:
