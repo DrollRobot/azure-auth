@@ -11,46 +11,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `cache="disk"` and `delete_cache()` work on Linux, keeping the tokens in the desktop's
-  keyring. Install the `disk-cache` extra (`azure-auth[disk-cache]`) to use them.
-- `AuthContext(keyring_unlock_prompt=False)` raises the new `KeyringLocked` instead of showing
-  the keyring's unlock prompt (Linux).
-- `scripts/tpm_entra_certificate.py` creates and manages app sign-in certificates on Linux,
-  like `TPMEntraCertificate.ps1` on Windows, with the private key in the TPM or the keyring.
-  Sign-in with a key in a Linux TPM is not supported yet.
-- `get_tenant_context(tenant, username=...)` signs in with that customer account where Entra
-  refuses the GDAP sign-in. `username_for(client)` and `partner_error_for(client)` tell which
-  account each client uses and why. `login_all(*clients)` signs every client in with one
-  account. When both accounts fail, `AuthError.partner_error` holds the partner's error.
-- `AuthContext(lookup_timeout=...)` sets how long each tenant lookup the context runs waits
-  for a sign-in host, including those of `get_tenant_context()`.
+- `AuthContext(username=...)` no longer needs a tenant. It finds the tenant from the username.
+- `Tenant.lookup_user(username)` finds a user's tenant without creating a context.
+- `get_tenant_context(username=...)` signs in as that customer account where Entra refuses the
+  GDAP sign-in.
+- `username_for(client)` and `partner_error_for(client)` tell which account a client uses, and
+  why.
+- `login_all(*clients)` signs every client in with the same account.
+- `AuthError.partner_error` holds the partner's error when the customer account fails too.
+- `delete_cache()` works on Linux.
+- `AuthContext(keyring_unlock_prompt=False)` raises `KeyringLocked` instead of showing the
+  Linux keyring's unlock prompt.
+- `scripts/tpm_entra_certificate.py` manages app certificates on Linux. Sign-in works with a
+  keyring key, not yet a TPM key.
 
 ### Changed
 
-- `AuthContext(username=...)` and `get_tenant_context(username=...)` no longer need a tenant
-  for a user sign-in: they find it from the username. `Tenant.lookup_user()` runs the same
-  lookup on its own. A personal Microsoft account address signs in at the personal-account
-  tenant.
-- **Breaking:** a tenant lookup no longer asks the China sign-in host unless China is named, in
-  `cloud`, `clouds=` or `lookup_clouds=`, so a network that cannot reach it no longer waits for
-  the timeout. A name that is a tenant in China and in another cloud now finds the other
-  cloud's tenant instead of raising `AmbiguousTenant`.
-- A tenant lookup waits up to 10 seconds for a sign-in host, not 30.
-- A GDAP customer context signs the partner in again when the customer tenant refuses the
-  partner's token because the partner has no sign-in for that client id, signed in too long
-  ago for Conditional Access, or has a saved sign-in that no longer works.
-- The Windows certificate script is now `TPMEntraCertificate.ps1`, and also lists, exports and
-  removes certificates. Run `TPMEntraCertificate.ps1 -New` where you ran
-  `New-TPMEntraCertificate.ps1`.
-- On Linux, a disk cache written by an earlier version, through PyGObject, is not read. Sign
-  in again.
+- **Breaking:** tenant lookups ask the China sign-in host only when China is named. Name China
+  to find a China tenant whose name another cloud also uses.
+- On Linux, `cache="disk"` needs the `disk-cache` extra instead of PyGObject. Install
+  `azure-auth[disk-cache]` and sign in again.
+- A tenant lookup waits 10 seconds for a sign-in host, not 30. Set it with
+  `AuthContext(lookup_timeout=...)`.
+- `New-TPMEntraCertificate.ps1` is replaced by `TPMEntraCertificate.ps1 -New`, which also
+  lists, exports and removes certificates.
 
 ### Security
 
-- On Linux, `cache="disk"` refuses a default keyring that has no password, which stores
-  secrets unencrypted on disk. Earlier versions could keep the tokens in such a keyring, in
-  plain text. Items written by 0.14.0 and earlier stay in the keyring: delete them by hand, for
-  example in Passwords and Keys.
+- On Linux, `cache="disk"` refuses a default keyring with no password, which stores tokens
+  unencrypted. Delete the items 0.14.0 and earlier saved there by hand, for example in
+  Passwords and Keys.
 
 ## [0.14.0] - 2026-11-27 - Disk cache reminder and delete_cache()
 
